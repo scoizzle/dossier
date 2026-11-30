@@ -379,6 +379,8 @@ jobs:
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
 
-      # Full history is scanned with gitleaks' default rules (no allowlist).
+      # Full history is scanned with gitleaks' default rules. The only suppression is
+      # .gitleaksignore: exact reviewed fingerprints for Dossier fact-key slugs that the
+      # generic-api-key rule misreads. Any new or moved finding still fails this job.
       - name: Scan git history
         run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner -v --exit-code 1 .'

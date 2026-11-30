@@ -19,8 +19,10 @@ public sealed partial class DossierStore
 
     /// <summary>
     /// post_facts. Resolution order, per fact: (a) keyed slot exists =&gt; insert, repoint
-    /// the slot, supersede the old fact, "replaced"; (b) live fact with the same
-    /// subject/kind/key and content_hash =&gt; "deduped"; (c) insert =&gt; "new".
+    /// the slot, supersede the old fact, "replaced" (or "deduped" when the repost is identical);
+    /// (b) live fact with the same subject/kind/key and content_hash =&gt; "deduped"; (c) insert =&gt;
+    /// "new". Whatever the verdict, each <c>supersedes</c> ref of kind fact then supersedes its target,
+    /// and the result names the ids it flipped in <c>superseded</c> when any took effect.
     /// An invalid item is rejected with a named error and the rest of the batch commits.
     /// </summary>
     public PostResult PostFacts(PostFactsRequest request) => PostFacts(request, WriterIdentity.Cli);
@@ -81,6 +83,17 @@ public sealed partial class DossierStore
                 continue;
             }
 
+            // A correction must name a fact that exists: a mistyped id would otherwise be stored and
+            // do nothing. Checked before anything is written for this item.
+            if (MissingSupersedesTarget(connection, transaction, resolvedRefs) is { } missing)
+            {
+                errors.Add(new PostError(
+                    index,
+                    "supersedes_target_not_found",
+                    $"fact[{index}] supersedes \"{missing}\", which is not a fact in this store"));
+                continue;
+            }
+
             // Hash the resolved refs: an "@x" target must hash as the fact id it points at, so a
             // repost (local id) and a direct-GUID post of the same edge agree on content_hash.
             var hash = ContentHash.Compute(fact.Text, fact.Data, resolvedRefs);
@@ -89,12 +102,24 @@ public sealed partial class DossierStore
                 ? null
                 : FindSlotFactId(connection, transaction, subject.Id, fact.Kind, fact.Key);
 
+            if (replacedId is not null && SlotOccupantIsIdentical(connection, transaction, replacedId, fact, resolvedRefs, hash))
+            {
+                // A keyed repost that changes nothing is a no-op, not a supersede: no new row, no
+                // status flip, no revision bump. Any difference, including one the hash ignores
+                // (tags, confidence, items, ref freshness, attachments), still replaces below.
+                var dedupedSuperseded = ApplySupersedes(connection, transaction, replacedId, resolvedRefs);
+                results.Add(new FactResult { Id = replacedId, Status = "deduped", DuplicateOf = replacedId, Superseded = dedupedSuperseded });
+                RegisterLocalId(localIds, fact.LocalId, replacedId);
+                continue;
+            }
+
             if (replacedId is not null)
             {
                 var id = InsertFact(connection, transaction, subject.Id, fact, resolvedRefs, hash, createdAt, identity);
                 PointSlotAt(connection, transaction, subject.Id, fact.Kind, fact.Key!, id);
                 SetFactStatus(connection, transaction, replacedId, "superseded");
-                results.Add(new FactResult { Id = id, Status = "replaced", Replaced = replacedId });
+                var replacedSuperseded = ApplySupersedes(connection, transaction, id, resolvedRefs);
+                results.Add(new FactResult { Id = id, Status = "replaced", Replaced = replacedId, Superseded = replacedSuperseded });
                 RegisterLocalId(localIds, fact.LocalId, id);
                 continue;
             }
@@ -102,7 +127,8 @@ public sealed partial class DossierStore
             var duplicateId = FindLiveFactByHash(connection, transaction, subject.Id, fact.Kind, fact.Key, hash);
             if (duplicateId is not null)
             {
-                results.Add(new FactResult { Id = duplicateId, Status = "deduped", DuplicateOf = duplicateId });
+                var duplicateSuperseded = ApplySupersedes(connection, transaction, duplicateId, resolvedRefs);
+                results.Add(new FactResult { Id = duplicateId, Status = "deduped", DuplicateOf = duplicateId, Superseded = duplicateSuperseded });
                 RegisterLocalId(localIds, fact.LocalId, duplicateId);
                 continue;
             }
@@ -113,7 +139,8 @@ public sealed partial class DossierStore
                 PointSlotAt(connection, transaction, subject.Id, fact.Kind, fact.Key, newId);
             }
 
-            results.Add(new FactResult { Id = newId, Status = "new" });
+            var newSuperseded = ApplySupersedes(connection, transaction, newId, resolvedRefs);
+            results.Add(new FactResult { Id = newId, Status = "new", Superseded = newSuperseded });
             RegisterLocalId(localIds, fact.LocalId, newId);
         }
 
@@ -142,6 +169,71 @@ public sealed partial class DossierStore
         };
 
         return new PostResult(response, errors);
+    }
+
+    /// <summary>A ref corrects a fact when it is <c>rel: supersedes</c> with <c>kind: fact</c>; any other kind is stored and inert.</summary>
+    private static bool IsCorrection(RefInput reference) =>
+        string.Equals(reference.Rel, "supersedes", StringComparison.Ordinal) && string.Equals(reference.Kind, "fact", StringComparison.Ordinal);
+
+    /// <summary>The first correction target that is not a fact in the store, or null when all exist.</summary>
+    private static string? MissingSupersedesTarget(SqliteConnection connection, SqliteTransaction transaction, IReadOnlyList<RefInput> refs)
+    {
+        foreach (var reference in refs.Where(IsCorrection))
+        {
+            using var command = Command(connection, transaction, "SELECT 1 FROM facts WHERE id = $id");
+            Bind(command, "$id", reference.Target);
+            if (command.ExecuteScalar() is null)
+            {
+                return reference.Target;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Correction by ref: each fact that <paramref name="factId"/> supersedes and that is still live
+    /// becomes superseded, and a slot that named it is emptied (as retract does), so a slot never
+    /// points at a superseded fact. A target that is already superseded or retracted is left alone,
+    /// so this writes only when a correction actually takes effect. It also runs for a deduped post:
+    /// reposting a correction applies it if its target is live, which is how a ref stored before
+    /// corrections took effect is brought into force. Returns the ids it flipped, or null when the
+    /// refs were inert, so the caller can report what a deduped or new post really changed.
+    /// </summary>
+    private static List<string>? ApplySupersedes(SqliteConnection connection, SqliteTransaction transaction, string factId, IReadOnlyList<RefInput> refs)
+    {
+        List<string>? flippedIds = null;
+
+        foreach (var reference in refs.Where(IsCorrection))
+        {
+            if (string.Equals(reference.Target, factId, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            int flipped;
+            using (var update = Command(
+                connection,
+                transaction,
+                "UPDATE facts SET status = 'superseded' WHERE id = $id AND status NOT IN ('superseded', 'retracted')"))
+            {
+                Bind(update, "$id", reference.Target);
+                flipped = update.ExecuteNonQuery();
+            }
+
+            if (flipped == 0)
+            {
+                continue;
+            }
+
+            using var slot = Command(connection, transaction, "DELETE FROM slots WHERE fact_id = $id");
+            Bind(slot, "$id", reference.Target);
+            slot.ExecuteNonQuery();
+
+            (flippedIds ??= new List<string>()).Add(reference.Target!);
+        }
+
+        return flippedIds;
     }
 
     private static void RegisterLocalId(Dictionary<string, string> localIds, string? localId, string factId)
@@ -445,6 +537,103 @@ public sealed partial class DossierStore
         Bind(command, "$status", status);
         Bind(command, "$id", factId);
         command.ExecuteNonQuery();
+    }
+
+    /// <summary>
+    /// True when the fact a slot names already says everything <paramref name="fact"/> says: the same
+    /// content hash (text, data, each ref's rel, kind, target and locator) and the same value in every
+    /// field the hash leaves out (tags, confidence, items, each ref's basis, confidence, seq and
+    /// freshness fields, and the attachments). The comparison is on the stored encodings, so it is
+    /// exactly "a repost would write the same row".
+    /// </summary>
+    private static bool SlotOccupantIsIdentical(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string occupantId,
+        FactInput fact,
+        IReadOnlyList<RefInput> refs,
+        string contentHash)
+    {
+        using (var command = Command(
+            connection,
+            transaction,
+            "SELECT content_hash, status, tags, confidence, items FROM facts WHERE id = $id"))
+        {
+            Bind(command, "$id", occupantId);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()
+                || reader.GetString(0) != contentHash
+                || reader.GetString(1) != "live"
+                || reader.GetString(2) != JsonCodec.SerializeStrings(fact.Tags ?? new List<string>())
+                || reader.GetDouble(3) != (fact.Confidence ?? 1.0)
+                || (reader.IsDBNull(4) ? null : reader.GetString(4)) != (fact.Items is { Count: > 0 } ? JsonCodec.Serialize(fact.Items) : null))
+            {
+                return false;
+            }
+        }
+
+        static string? Canonical(JsonElement? value) => value.HasValue ? CanonicalJson.Write(value.Value) : null;
+
+        var storedRefs = ReadRefs(connection, occupantId, transaction);
+        if (storedRefs.Count != refs.Count)
+        {
+            return false;
+        }
+
+        // Stored refs come back in seq order; an input ref without a seq is stored at its index.
+        var wantedRefs = refs.Select((reference, index) => (Ref: reference, Seq: reference.Seq ?? index)).OrderBy(pair => pair.Seq).ToList();
+        for (var index = 0; index < storedRefs.Count; index++)
+        {
+            var stored = storedRefs[index];
+            var (wanted, seq) = wantedRefs[index];
+            if (stored.Seq != seq
+                || stored.Rel != wanted.Rel
+                || stored.Kind != wanted.Kind
+                || stored.Target != wanted.Target
+                || Canonical(stored.Locator) != Canonical(wanted.Locator)
+                || stored.Basis != wanted.Basis
+                || stored.Confidence != wanted.Confidence
+                || stored.Rev != wanted.Rev
+                || stored.Snapshot != wanted.Snapshot
+                || stored.SnapshotHash != wanted.SnapshotHash
+                || stored.Etag != wanted.Etag
+                || stored.VerifiedAt != wanted.VerifiedAt
+                || stored.Valid != wanted.Valid)
+            {
+                return false;
+            }
+        }
+
+        // Same rows InsertFact would write: an attachment without a sha256 is skipped, and a repeated
+        // sha256 keeps its last entry (INSERT OR REPLACE).
+        var wantedAttachments = new SortedDictionary<string, AttachmentInput>(StringComparer.Ordinal);
+        foreach (var attachment in fact.Attachments ?? new List<AttachmentInput>())
+        {
+            if (!string.IsNullOrWhiteSpace(attachment.Sha256))
+            {
+                wantedAttachments[attachment.Sha256] = attachment;
+            }
+        }
+
+        var storedAttachments = ReadAttachments(connection, occupantId, transaction);
+        if (storedAttachments.Count != wantedAttachments.Count)
+        {
+            return false;
+        }
+
+        foreach (var stored in storedAttachments)
+        {
+            if (!wantedAttachments.TryGetValue(stored.Sha256, out var wanted)
+                || stored.Filename != (wanted.Filename ?? string.Empty)
+                || stored.Mime != (wanted.Mime ?? string.Empty)
+                || stored.Bytes != wanted.Bytes
+                || Canonical(stored.Perceptual) != Canonical(wanted.Perceptual))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private static string? FindLiveFactByHash(

@@ -6,6 +6,12 @@ namespace Dossier;
 
 public sealed partial class DossierStore
 {
+    /// <summary>Test seam: runs inside a filtered search, after the derived set is read and before the page is.</summary>
+    internal Action? SearchProbe { get; set; }
+
+    /// <summary>Test seam: the fact ids a status filter is about to derive a status for.</summary>
+    internal Action<IReadOnlyList<string>>? StatusDerivationProbe { get; set; }
+
     private const int DefaultLimit = 20;
     private const int MaxLimit = 100;
 
@@ -32,6 +38,7 @@ public sealed partial class DossierStore
         var parameters = new Dictionary<string, object?>(StringComparer.Ordinal);
 
         using var connection = OpenConnection();
+        using var snapshot = new ReadSnapshot(connection);
 
         if (request.Subject is not null)
         {
@@ -68,7 +75,39 @@ public sealed partial class DossierStore
             parameters["$actor"] = request.Actor;
         }
 
-        if (request.Status is not null)
+        var currency = new CurrencyReader(connection, null);
+        if (request.Status is StatusLive or StatusStale or StatusContested)
+        {
+            // These three are derived, so the filter is too: a stored-live fact that is stale or
+            // contested is not live. The derived ids go into the query itself, which keeps the count
+            // and the keyset paging exact. Only a row the other filters already admit can reach the
+            // page, so only those are described: the cost follows the result, not the store.
+            var candidates = NonLiveCandidates(connection, conditions, parameters);
+            StatusDerivationProbe?.Invoke(candidates);
+            var derived = new List<(string Id, string Status)>(candidates.Count);
+            foreach (var id in candidates)
+            {
+                var status = currency.Describe(id).Status;
+                if (status is StatusStale or StatusContested)
+                {
+                    derived.Add((id, status));
+                }
+            }
+
+            SearchProbe?.Invoke();
+            conditions.Add("f.status NOT IN ('superseded', 'retracted')");
+            if (request.Status == StatusLive)
+            {
+                conditions.Add("f.id NOT IN (SELECT value FROM json_each($derived))");
+                parameters["$derived"] = JsonCodec.SerializeStrings(derived.Select(entry => entry.Id).ToList());
+            }
+            else
+            {
+                conditions.Add("f.id IN (SELECT value FROM json_each($derived))");
+                parameters["$derived"] = JsonCodec.SerializeStrings(derived.Where(entry => entry.Status == request.Status).Select(entry => entry.Id).ToList());
+            }
+        }
+        else if (request.Status is not null)
         {
             conditions.Add("f.status = $status");
             parameters["$status"] = request.Status;
@@ -109,7 +148,7 @@ public sealed partial class DossierStore
         {
             join = "JOIN facts_fts ON facts_fts.rowid = f.rowid";
             conditions.Add("facts_fts MATCH $q");
-            parameters["$q"] = request.Q;
+            parameters["$q"] = LiteralizeQuery(request.Q);
             scoreExpression = "bm25(facts_fts, 10.0, 3.0)";
         }
 
@@ -192,6 +231,16 @@ public sealed partial class DossierStore
         }
 
         var hits = page.Select(row => row.ToView()).ToList();
+        var involved = currency.Involved(hits.Select(hit => hit.Id).ToList());
+        foreach (var hit in hits)
+        {
+            // A hit reports its derived status. One with no currency ref is its lifecycle, read as live
+            // unless it is superseded or retracted, which is what a filter on those asked for.
+            hit.Status = hit.Status is StatusSuperseded or StatusRetracted ? hit.Status
+                : involved.Contains(hit.Id) ? currency.Describe(hit.Id).Status
+                : StatusLive;
+        }
+
         var complete = total <= hits.Count;
 
         return new SearchResponse
@@ -205,6 +254,154 @@ public sealed partial class DossierStore
                 : EncodeCursor(page[^1].CreatedAt, page[^1].Id, page[^1].Score),
         };
     }
+
+    /// <summary>The refs that can change a fact's derived status, matching CurrencyReader's predicate.</summary>
+    private const string StatusCurrencyRefs = "r.kind = 'fact' AND r.rel IN ('derived_from', 'refutes', 'contradicts', 'supersedes')";
+
+    /// <summary>
+    /// The rows a status filter has to describe: those the other filters admit that carry or receive a
+    /// currency ref. A row outside them cannot be on the page, so deriving its status would only cost
+    /// time that grows with the store.
+    /// </summary>
+    private static List<string> NonLiveCandidates(
+        SqliteConnection connection,
+        IReadOnlyList<string> conditions,
+        IReadOnlyDictionary<string, object?> parameters)
+    {
+        var sql = new StringBuilder();
+        sql.Append("SELECT f.id FROM facts f WHERE f.status NOT IN ('superseded', 'retracted') AND f.id IN (");
+        sql.Append("SELECT r.fact_id FROM refs r WHERE ").Append(StatusCurrencyRefs);
+        sql.Append(" UNION SELECT r.target FROM refs r WHERE ").Append(StatusCurrencyRefs).Append(')');
+        if (conditions.Count > 0)
+        {
+            sql.Append(" AND ").Append(string.Join(" AND ", conditions));
+        }
+
+        sql.Append(" ORDER BY f.rowid");
+
+        var candidates = new List<string>();
+        using var command = Command(connection, null, sql.ToString());
+        BindAll(command, parameters);
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+        {
+            candidates.Add(reader.GetString(0));
+        }
+
+        return candidates;
+    }
+
+    /// <summary>
+    /// Makes a plain-text q mean what it says. FTS5 reads a bare term containing '-', ':', '.', '/' and
+    /// the like as syntax ("Self-taught" becomes column "taught"), so such a term is wrapped in double
+    /// quotes, which FTS5 then tokenizes as a phrase. Everything that already is FTS5 syntax is passed
+    /// through untouched: quoted strings, parentheses, AND/OR/NOT/NEAR, a trailing '*', a leading '^',
+    /// and a "text:" or "tags:" column filter (its value is quoted when it needs it).
+    /// </summary>
+    internal static string LiteralizeQuery(string q)
+    {
+        var builder = new StringBuilder(q.Length + 8);
+        var index = 0;
+        while (index < q.Length)
+        {
+            var current = q[index];
+            if (char.IsWhiteSpace(current) || current is '(' or ')')
+            {
+                builder.Append(current);
+                index++;
+                continue;
+            }
+
+            if (current == '"')
+            {
+                // A quoted string is copied as written, including a doubled quote inside it. One that
+                // never closes is left for FTS5 to reject.
+                var end = index + 1;
+                while (end < q.Length && (q[end] != '"' || (end + 1 < q.Length && q[end + 1] == '"')))
+                {
+                    end += q[end] == '"' ? 2 : 1;
+                }
+
+                end = Math.Min(end + 1, q.Length);
+                builder.Append(q, index, end - index);
+                index = end;
+                continue;
+            }
+
+            var start = index;
+            while (index < q.Length && !char.IsWhiteSpace(q[index]) && q[index] is not ('(' or ')' or '"'))
+            {
+                index++;
+            }
+
+            AppendTerm(builder, q.AsSpan(start, index - start));
+        }
+
+        return builder.ToString();
+    }
+
+    private static void AppendTerm(StringBuilder builder, ReadOnlySpan<char> term)
+    {
+        foreach (var column in FtsColumns)
+        {
+            if (term.Length > column.Length && term[column.Length] == ':' && term.StartsWith(column, StringComparison.OrdinalIgnoreCase))
+            {
+                builder.Append(term[..(column.Length + 1)]);
+                term = term[(column.Length + 1)..];
+                break;
+            }
+        }
+
+        var prefix = term.Length > 1 && term[^1] == '*';
+        if (prefix)
+        {
+            term = term[..^1];
+        }
+
+        // Quote a term that mixes word characters with something FTS5 would parse, and one whose
+        // operator characters are not where FTS5 requires them: '^' only leads a term, '*' only
+        // trails one, and '+' or ',' inside a word are literal text, not syntax.
+        var hasWord = false;
+        var hasOther = false;
+        var misplaced = false;
+        for (var index = 0; index < term.Length; index++)
+        {
+            var value = term[index];
+            if (IsWordCharacter(value))
+            {
+                hasWord = true;
+            }
+            else if (value is not ('^' or '+' or ',' or '*'))
+            {
+                hasOther = true;
+            }
+
+            misplaced = misplaced
+                || (value == '^' && index > 0)
+                || (value == '*' && index < term.Length - 1)
+                || ((value is '+' or ',') && index > 0 && IsWordCharacter(term[index - 1]));
+        }
+
+        if (misplaced || (hasWord && hasOther))
+        {
+            builder.Append('"').Append(term).Append('"');
+        }
+        else
+        {
+            builder.Append(term);
+        }
+
+        if (prefix)
+        {
+            builder.Append('*');
+        }
+    }
+
+    private static bool IsWordCharacter(char value) =>
+        char.IsLetterOrDigit(value) || value == '_' || value >= 0x80;
+
+    /// <summary>The columns of facts_fts, the only names a column filter may use.</summary>
+    private static readonly string[] FtsColumns = ["text", "tags"];
 
     /// <summary>search with brief=true: same query, total/complete/next, one short line per hit.</summary>
     public BriefSearchResponse SearchBrief(SearchRequest request)
@@ -378,12 +575,12 @@ public sealed partial class DossierStore
     }
 
     /// <summary>Subject ids whose id equals the value exactly, or whose name/alias matches casefolded.</summary>
-    private static List<string> ResolveSubjectIds(SqliteConnection connection, string value)
+    private static List<string> ResolveSubjectIds(SqliteConnection connection, string value, SqliteTransaction? transaction = null)
     {
         var wanted = Names.Normalize(value);
         var ids = new List<string>();
 
-        using var command = Command(connection, null, "SELECT id, name, aliases FROM subjects");
+        using var command = Command(connection, transaction, "SELECT id, name, aliases FROM subjects");
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {

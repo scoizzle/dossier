@@ -1,0 +1,16 @@
+# Fingerprints of reviewed, non-credential findings. Each entry is one exact
+# commit:file:rule:line. Dossier's fact schema names a field "key"; the values are
+# human-readable fact slugs (e.g. q-bm25-...-weights), which gitleaks' generic-api-key
+# rule reads as an API key. Suppressing a fingerprint does not weaken the scan: any
+# new or moved finding still fails the job. See PR 48.
+
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/audit.json:generic-api-key:555
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/knowledge/03-multi-agent-and-research.json:generic-api-key:12
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-scripts-node.json:generic-api-key:54
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-scripts-node.json:generic-api-key:286
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-src-publish-2.json:generic-api-key:11
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-src-search.json:generic-api-key:60
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-src-web.json:generic-api-key:70
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-tests-compile.json:generic-api-key:262
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-tests-compile.json:generic-api-key:278
+b0140fd89299ec4ad29a69131df543d85f2ba9ae:scripts/self-map/swarm/swarm-www-graph-1.json:generic-api-key:38

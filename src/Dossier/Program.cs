@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 using Dossier;
 
 const string usage = "usage: dossier <init|version|dump --source <path> --subject <name>|post --file <path> [--dry-run]|correlate [--subject <name>] [--matcher <name>]...|check --subject <text> [--drafts <file|->] [--limit <n>]|search [--brief|--q|--subject|--tag|--kind|--status|--ref-target|--direction|--limit ...]|show <factId>|verify <factId>... [--require-current]|retract <id>|changes [--since <n>|--last <n>] [--limit <n>] [--subject <name>]|dossier compile --subject ...|publish --out <dir> [--format md|jsonl] [--subject --budget --budget-mode --depth --facts --assets --index-max-tokens --max-files --max-file-bytes --max-total-bytes --profile --respect-limits]|import --from <dir> [--db <path>]|mcp|serve>";
@@ -367,9 +369,8 @@ try
         case "mcp":
         {
             // stdout carries protocol messages only. DOSSIER_AGENT names the writer when the client
-            // sends no clientInfo.name; McpServer sanitizes it with the same rules either way.
-            new McpServer(new DossierStore(), Environment.GetEnvironmentVariable("DOSSIER_AGENT")).Run(Console.In, Console.Out);
-            return 0;
+            // sends no clientInfo.name; the shared registration sanitizes it either way.
+            return McpStdio.RunAsync(new DossierStore(), Environment.GetEnvironmentVariable("DOSSIER_AGENT")).GetAwaiter().GetResult();
         }
 
         case "serve":
@@ -409,6 +410,11 @@ try
                 e.Cancel = true;
                 stop.Set();
             };
+            using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                stop.Set();
+            });
             stop.Wait();
             return 0;
         }

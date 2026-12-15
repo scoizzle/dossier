@@ -137,7 +137,7 @@ internal static class TestServers
             {
                 server.Start();
             }
-            catch (Exception exception) when (exception is HttpListenerException or SocketException)
+            catch (Exception exception) when (exception is IOException or SocketException or HttpListenerException)
             {
                 server.Dispose();
                 continue;

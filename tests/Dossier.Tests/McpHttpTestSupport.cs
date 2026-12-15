@@ -82,7 +82,7 @@ internal static class TestMcpHttp
     public static HttpRequestMessage Post(
         string? body,
         string? sessionId = null,
-        string accept = "application/json",
+        string accept = "application/json, text/event-stream",
         string? protocolVersion = "2025-06-18",
         string contentType = "application/json",
         string? traceparent = null,
@@ -176,19 +176,19 @@ internal static class TestMcpHttp
     public static string CallBody(int id, string method, object? parameters = null) =>
         JsonSerializer.Serialize(new { jsonrpc = "2.0", id, method, @params = parameters });
 
-    public static async Task<(HttpResponseMessage Response, string SessionId)> InitializeAsync(
-        HttpClient http,
-        string accept = "application/json",
-        string protocolVersion = "2025-06-18",
-        string? traceparent = null,
-        string? authorization = null)
+    /// <summary>Reads one JSON-RPC response body from either a plain JSON or an SSE response.</summary>
+    public static async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response)
     {
-        using var request = Post(InitializeBody(protocolVersion), accept: accept, traceparent: traceparent, authorization: authorization);
-        var response = await http.SendAsync(request);
-        var sessionId = response.Headers.TryGetValues("Mcp-Session-Id", out var values)
-            ? values.Single()
-            : throw new InvalidOperationException("initialize response did not carry Mcp-Session-Id");
-        return (response, sessionId);
+        if (response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+        {
+            using var stream = await response.Content.ReadAsStreamAsync();
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var frames = await TestSse.ReadFramesAsync(reader, 1, cts.Token);
+            return JsonDocument.Parse(frames[0].Text).RootElement.Clone();
+        }
+
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.Clone();
     }
 }
 
@@ -467,7 +467,7 @@ internal sealed class SpanCollector : IDisposable
         TraceId = traceId;
         listener = new ActivityListener
         {
-            ShouldListenTo = source => source.Name == DossierTelemetry.SourceName,
+            ShouldListenTo = source => source.Name is DossierTelemetry.SourceName or "Experimental.ModelContextProtocol" or "Microsoft.AspNetCore",
             Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
             SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
             ActivityStopped = activity =>

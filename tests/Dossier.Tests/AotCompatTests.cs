@@ -85,7 +85,8 @@ public sealed class AotCompatTests
     public async Task Version_McpServerInfoMatchesCommand()
     {
         using var db = new TempDb();
-        var reply = new McpServer(db.Store).Handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""")!;
+        var reply = new McpServer(db.Store).Handle(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}""")!;
         var info = JsonDocument.Parse(reply.ToJsonString()).RootElement.GetProperty("result").GetProperty("serverInfo");
         await Assert.That(info.GetProperty("version").GetString()).IsEqualTo(ExpectedVersion());
     }
@@ -440,11 +441,13 @@ public sealed class AotCompatTests
             {
                 Content = new StringContent(TestMcpHttp.InitializeBody(), Encoding.UTF8, "application/json"),
             };
-            request.Headers.TryAddWithoutValidation("Accept", "application/json");
+            request.Headers.TryAddWithoutValidation("Accept", "application/json, text/event-stream");
             using var response = await http.SendAsync(request);
             await Assert.That((int)response.StatusCode).IsEqualTo(200);
-            await Assert.That(response.Headers.Contains("Mcp-Session-Id")).IsTrue();
-            var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            await Assert.That(response.Headers.Contains("Mcp-Session-Id")).IsFalse();
+            var text = await response.Content.ReadAsStringAsync();
+            var data = text.Split('\n').Single(line => line.StartsWith("data: ", StringComparison.Ordinal))["data: ".Length..];
+            var body = JsonDocument.Parse(data).RootElement;
             await Assert.That(body.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString()).IsEqualTo("dossier");
         }
         finally

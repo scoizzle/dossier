@@ -343,11 +343,16 @@ public sealed class McpTests
         await Assert.That(longActor.Length).IsEqualTo(64);
         await Assert.That(longActor).IsEqualTo(new string('a', 64));
 
-        // A non-string name does not fail initialize, and it is not a name: the default is used.
+        // A non-string name is rejected by the SDK's typed initialize params as a parse error.
         var numeric = new McpServer(db.Store);
         var numericInit = numeric.Handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":42}}}""");
-        await Assert.That(numericInit!.ContainsKey("result")).IsTrue();
-        await Assert.That(Provenance(db.Store, PostInProcess(numeric, "numeric name")).GetProperty("actor").GetString())
+        await Assert.That(numericInit!.ContainsKey("error")).IsTrue();
+
+        // A missing name leaves the default actor in place.
+        var unnamed = new McpServer(db.Store);
+        var unnamedInit = unnamed.Handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"","version":"0"}}}""");
+        await Assert.That(unnamedInit!.ContainsKey("result")).IsTrue();
+        await Assert.That(Provenance(db.Store, PostInProcess(unnamed, "unnamed")).GetProperty("actor").GetString())
             .IsEqualTo("mcp-client");
     }
 

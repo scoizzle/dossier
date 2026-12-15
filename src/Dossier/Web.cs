@@ -2,18 +2,30 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Reflection;
 using System.Text;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 namespace Dossier;
 
+public sealed class WebServerOptions
+{
+    /// <summary>IP address to bind; loopback by default. Non-loopback requires <see cref="Auth"/>.</summary>
+    public string BindAddress { get; init; } = "127.0.0.1";
+    public McpAuthOptions? Auth { get; init; }
+}
+
 /// <summary>
-/// Minimal read-only web UI and JSON API, bound to loopback only (127.0.0.1, plus the
-/// <c>localhost</c> name when every address it resolves to is loopback and the first of them can be
-/// bound). The managed HttpListener rejects bracketed IPv6 prefixes, so <c>[::1]</c> is reached
-/// through the <c>localhost</c> prefix where that resolves to ::1. Every endpoint calls the same
-/// core entry points as the CLI and MCP transports.
+/// Web UI, <c>/api/*</c> JSON endpoints and the stateless Streamable HTTP MCP endpoint at
+/// <c>/mcp</c>, hosted on Kestrel. Defaults to loopback (127.0.0.1; <c>localhost</c> resolves to
+/// loopback addresses too). Every request on a loopback bind whose Host header is not called
+/// 127.0.0.1, localhost or [::1] for the serve port is refused (DNS-rebinding protection).
 /// </summary>
 public sealed class WebServer : IDisposable
 {
@@ -36,12 +48,10 @@ public sealed class WebServer : IDisposable
     private static readonly byte[] KeepaliveFrame = Encoding.UTF8.GetBytes(": keepalive " + new string(' ', 1024) + "\n\n");
 
     private readonly DossierStore store;
-    private readonly HttpListener listener = new();
     private readonly WebServerOptions options;
     private readonly IPAddress bindAddress;
     private readonly bool loopbackOnly;
-    private readonly McpHttpTransport mcp;
-    private readonly List<IDisposable> disposables = new();
+    private readonly IPAddress? extraLocalhostAddress;
     private readonly TimeSpan revisionPollInterval;
     private readonly CancellationTokenSource shutdown = new();
     private readonly ConcurrentDictionary<Task, byte> handlers = new();
@@ -50,10 +60,11 @@ public sealed class WebServer : IDisposable
     private long revision;
     private TaskCompletionSource revisionChanged = NewSignal();
 
-    private Task? loop;
+    private WebApplication? app;
     private Task? poller;
     private int openStreams;
     private int stopped;
+    private int disposed;
 
     /// <param name="revisionPollInterval">
     /// How often the background poller reads <see cref="DossierStore.Revision"/>. Short values keep tests
@@ -69,54 +80,47 @@ public sealed class WebServer : IDisposable
             throw new ArgumentException($"--bind must be an IP address, got \"{this.options.BindAddress}\"");
         }
 
+        if (this.options.Auth is { } auth && auth.Validate() is { } authError)
+        {
+            throw new InvalidOperationException(authError);
+        }
+
         bindAddress = parsedBind;
         loopbackOnly = IPAddress.IsLoopback(bindAddress);
 
-        IMcpTokenAuthenticator? authenticator = this.options.Authenticator;
-        if (authenticator is null && this.options.Auth is not null)
-        {
-            var created = new McpTokenAuthenticator(this.options.Auth);
-            authenticator = created;
-            disposables.Add(created);
-        }
-
-        if (!loopbackOnly && authenticator is null)
+        if (!loopbackOnly && this.options.Auth is null)
         {
             throw new InvalidOperationException(
                 $"refusing to bind to non-loopback address {bindAddress} without MCP bearer authentication; configure --issuer and --audience (or DOSSIER_MCP_ISSUER and DOSSIER_MCP_AUDIENCE)");
         }
 
-        mcp = new McpHttpTransport(store, authenticator, this.options.Mcp);
-        Port = port;
-
         if (bindAddress.Equals(IPAddress.Loopback))
         {
-            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-            if (ShouldAddLocalhostPrefix(ResolveLocalhost(), CanBind))
+            var localhost = ResolveLocalhost();
+            if (ShouldAddLocalhostPrefix(localhost, CanBind) && !localhost[0].Equals(bindAddress))
             {
-                listener.Prefixes.Add($"http://localhost:{port}/");
+                extraLocalhostAddress = localhost[0];
             }
-            else
+            else if (!ShouldAddLocalhostPrefix(localhost, CanBind))
             {
                 Console.Error.WriteLine("warning: 'localhost' is not served (it does not resolve solely to bindable loopback addresses); serving 127.0.0.1 only");
             }
         }
         else if (bindAddress.Equals(IPAddress.IPv6Loopback))
         {
-            if (ShouldAddLocalhostPrefix(ResolveLocalhost(), CanBind))
-            {
-                listener.Prefixes.Add($"http://localhost:{port}/");
-            }
-            else
+            var localhost = ResolveLocalhost();
+            if (!ShouldAddLocalhostPrefix(localhost, CanBind))
             {
                 throw new InvalidOperationException("refusing to bind to [::1]: localhost does not resolve to a bindable loopback address");
             }
+
+            if (!localhost[0].Equals(bindAddress))
+            {
+                extraLocalhostAddress = localhost[0];
+            }
         }
-        else
-        {
-            var host = bindAddress.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{bindAddress}]" : bindAddress.ToString();
-            listener.Prefixes.Add($"http://{host}:{port}/");
-        }
+
+        Port = port;
     }
 
     private static IPAddress[] ResolveLocalhost()
@@ -132,27 +136,16 @@ public sealed class WebServer : IDisposable
     }
 
     /// <summary>
-    /// Registers the <c>localhost</c> prefix only when the name is safe and usable: it resolved to at
-    /// least one address, every address is loopback, and the first address (the one the prefix binds)
-    /// can actually be listened on. On a host where localhost resolves to ::1 first but IPv6 loopback
-    /// cannot be bound, registering the prefix would make <see cref="Start"/> throw; skipping it keeps
-    /// 127.0.0.1 serving.
+    /// Registers the <c>localhost</c> address only when the name is safe and usable: it resolved to
+    /// at least one address, every address is loopback, and the first address can actually be bound.
     /// </summary>
     internal static bool ShouldAddLocalhostPrefix(IPAddress[] addresses, Func<IPAddress, bool> canBind) =>
         addresses.Length > 0 && addresses.All(IPAddress.IsLoopback) && canBind(addresses[0]);
 
-    /// <summary>Binds a throwaway socket to the address on an ephemeral port to see if it is usable.</summary>
     private static bool CanBind(IPAddress address) => CanBind(address, CreateSocket);
 
-    /// <summary>The production socket factory: one TCP socket for the address's own family.</summary>
     private static Socket CreateSocket(IPAddress address) => new(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
 
-    /// <summary>
-    /// Both the socket creation and the bind sit inside the try: on a host where <c>localhost</c>
-    /// resolves to ::1 but IPv6 sockets cannot be created, the constructor itself throws. Any
-    /// socket-level failure means the address is not usable, so the probe answers false instead of
-    /// letting the exception escape <see cref="ShouldAddLocalhostPrefix"/> and the constructor.
-    /// </summary>
     internal static bool CanBind(IPAddress address, Func<IPAddress, Socket> createSocket)
     {
         Socket? socket = null;
@@ -173,11 +166,8 @@ public sealed class WebServer : IDisposable
     }
 
     /// <summary>
-    /// Defense in depth only. The real DNS-rebinding protection is that no wildcard (+ or *) prefix
-    /// is ever registered: HttpListener matches the Host header against the registered loopback
-    /// prefixes and answers anything else itself. This checks the raw Host header: loopback name
-    /// (localhost, 127.0.0.1, [::1]) with the serve port or no port. A missing Host (HTTP/1.0) is
-    /// accepted because the sockets are loopback-bound.
+    /// Checks the raw Host header: loopback name (localhost, 127.0.0.1, [::1]) with the serve port
+    /// or no port. A missing Host (HTTP/1.0) is accepted because the sockets are loopback-bound.
     /// </summary>
     internal static bool IsLoopbackHost(string? hostHeader, int port)
     {
@@ -218,7 +208,7 @@ public sealed class WebServer : IDisposable
             }
         }
 
-        if (portText is not null && !(int.TryParse(portText, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var parsed) && parsed == port))
+        if (portText is not null && !(int.TryParse(portText, NumberStyles.None, CultureInfo.InvariantCulture, out var parsed) && parsed == port))
         {
             return false;
         }
@@ -228,36 +218,83 @@ public sealed class WebServer : IDisposable
 
     private bool IsAllowedHost(string? hostHeader, int port) => !loopbackOnly || IsLoopbackHost(hostHeader, port);
 
-    internal int McpSessionCount => mcp.SessionCount;
+    public int Port { get; private set; }
 
-    public int Port { get; }
-
-    /// <summary>
-    /// Test seam: the counter read behind the poller. A reader that throws is how a test proves the
-    /// poll loop survives an exception it does not name.
-    /// </summary>
+    /// <summary>Test seam: the counter read behind the poller.</summary>
     internal Func<long>? RevisionReader { get; set; }
 
-    /// <summary>
-    /// Test seam: the journal read behind an event stream. A reader that throws is how a test proves a
-    /// failing journal read skips one tick instead of ending the stream.
-    /// </summary>
+    /// <summary>Test seam: the journal read behind an event stream.</summary>
     internal Func<long, int, ChangesPage>? ChangesReader { get; set; }
 
-    /// <summary>
-    /// How long an idle stream waits before writing a keepalive comment (and retrying a journal read
-    /// that failed). Short values keep tests fast; the default is what a person running
-    /// <c>dossier serve</c> gets.
-    /// </summary>
+    /// <summary>How long an idle stream waits before writing a keepalive comment.</summary>
     internal TimeSpan KeepaliveInterval { get; set; } = DefaultKeepaliveInterval;
 
     public void Start()
     {
-        // Read once here so a stream opened before the first poll already has a truthful baseline.
         revision = ReadRevision();
-        listener.Start();
-        mcp.Start();
-        loop = Task.Run(Loop);
+        var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
+        builder.Logging.ClearProviders();
+        builder.WebHost.ConfigureKestrel(kestrel =>
+        {
+            kestrel.Listen(bindAddress, Port);
+            if (extraLocalhostAddress is { } extra)
+            {
+                kestrel.Listen(extra, Port);
+            }
+        });
+
+        if (options.Auth is { } auth)
+        {
+            McpAuthConfiguration.AddMcpAuth(builder.Services, auth);
+        }
+
+        builder.Services
+            .AddMcpServer(DossierMcp.ConfigureOptions)
+            .WithHttpTransport(transport => transport.SessionMode = ModelContextProtocol.AspNetCore.HttpServerSessionMode.Stateless)
+            .WithDossier(store);
+
+        var application = builder.Build();
+        app = application;
+
+        application.Use(async (context, next) =>
+        {
+            if (!IsAllowedHost(context.Request.Headers.Host.ToString(), Port))
+            {
+                await WriteAsync(context, 421, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_host", "host not allowed")));
+                return;
+            }
+
+            await next().ConfigureAwait(false);
+        });
+
+        if (options.Auth is not null)
+        {
+            application.UseAuthentication();
+            application.Use(async (context, next) =>
+            {
+                if (context.Request.Path.StartsWithSegments("/mcp") && context.User.Identity?.IsAuthenticated != true)
+                {
+                    await context.ChallengeAsync().ConfigureAwait(false);
+                    return;
+                }
+
+                await next().ConfigureAwait(false);
+            });
+        }
+
+        application.Use(async (context, next) =>
+        {
+            if (context.Request.Path == "/mcp")
+            {
+                await next().ConfigureAwait(false);
+                return;
+            }
+
+            await HandleWebAsync(context).ConfigureAwait(false);
+        });
+
+        application.MapMcp("/mcp");
+        application.Start();
         poller = Task.Run(PollRevisionAsync);
     }
 
@@ -276,35 +313,13 @@ public sealed class WebServer : IDisposable
         {
         }
 
-        mcp.Stop();
-
-        try
-        {
-            if (listener.IsListening)
-            {
-                listener.Stop();
-            }
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-
-        try
-        {
-            loop?.Wait(TimeSpan.FromSeconds(5));
-        }
-        catch (AggregateException)
-        {
-        }
-
-        var running = handlers.Keys.ToArray();
-        if (running.Length > 0)
+        if (app is { } application)
         {
             try
             {
-                Task.WaitAll(running, TimeSpan.FromSeconds(2));
+                application.StopAsync(new CancellationTokenSource(TimeSpan.FromSeconds(2)).Token).GetAwaiter().GetResult();
             }
-            catch (AggregateException)
+            catch (Exception exception) when (exception is OperationCanceledException or ObjectDisposedException or InvalidOperationException)
             {
             }
         }
@@ -316,133 +331,50 @@ public sealed class WebServer : IDisposable
         catch (AggregateException)
         {
         }
-
-        try
-        {
-            listener.Close();
-        }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (HttpListenerException)
-        {
-            // Stop() above already removed every prefix and closed its endpoints. Close() walks the
-            // prefixes again, and HttpEndPointManager.RemovePrefixInternal opens a fresh endpoint
-            // socket for each just to remove a prefix that is no longer registered; on a port that a
-            // lingering TIME_WAIT connection (or another process) still holds, that bind fails with
-            // "Address already in use". Nothing is left to release at this point, so the throw on a
-            // listener that is already stopped is swallowed rather than surfacing from Dispose().
-        }
-
-        foreach (var disposable in disposables)
-        {
-            disposable.Dispose();
-        }
-
-        mcp.Dispose();
     }
 
-    public void Dispose() => Stop();
-
-    /// <summary>
-    /// Accepts one context at a time but never runs a handler on this loop: each context is dispatched and
-    /// tracked before the next accept, so an open event stream cannot starve other requests.
-    /// </summary>
-    private async Task Loop()
+    public void Dispose()
     {
-        while (listener.IsListening)
+        Stop();
+        if (Interlocked.Exchange(ref disposed, 1) == 0)
         {
-            HttpListenerContext context;
-            try
+            if (app is { } application)
             {
-                context = await listener.GetContextAsync().ConfigureAwait(false);
-            }
-            catch (Exception exception) when (exception is HttpListenerException or ObjectDisposedException or InvalidOperationException)
-            {
-                return;
+                try
+                {
+                    application.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                }
+                catch (Exception exception) when (exception is ObjectDisposedException or InvalidOperationException or IOException)
+                {
+                }
             }
 
-            var handler = Task.Run(() => HandleTrackedAsync(context));
-            handlers[handler] = 0;
-            _ = handler.ContinueWith(
-                static (task, state) => ((ConcurrentDictionary<Task, byte>)state!).TryRemove(task, out _),
-                handlers,
-                CancellationToken.None,
-                TaskContinuationOptions.ExecuteSynchronously,
-                TaskScheduler.Default);
+            shutdown.Dispose();
         }
     }
 
-    /// <summary>No exception escapes a handler: a failed request still gets an answer, or is aborted.</summary>
-    private async Task HandleTrackedAsync(HttpListenerContext context)
-    {
-        using var activity = DossierTelemetry.StartHttpServer(context.Request);
-        try
-        {
-            await HandleAsync(context).ConfigureAwait(false);
-            DossierTelemetry.CompleteHttpServer(activity, SafeStatusCode(context));
-        }
-        catch (Exception exception)
-        {
-            DossierTelemetry.SetError(activity, exception.GetType().Name, "unhandled HTTP request exception");
-            try
-            {
-                Write(context, 500, "application/json", Ops.Serialize(ErrorEnvelope.Of("internal", exception.Message)));
-            }
-            catch (Exception writeException) when (writeException is IOException or HttpListenerException or ObjectDisposedException or InvalidOperationException or SocketException)
-            {
-                // The response had already started (a stream) or the peer is gone: drop the connection.
-                TryAbort(context.Response);
-            }
-        }
-    }
-
-    private static int SafeStatusCode(HttpListenerContext context)
-    {
-        try
-        {
-            return context.Response.StatusCode;
-        }
-        catch (Exception exception) when (exception is ObjectDisposedException or InvalidOperationException)
-        {
-            return 200;
-        }
-    }
-
-    private async Task HandleAsync(HttpListenerContext context)
+    private async Task HandleWebAsync(HttpContext context)
     {
         var request = context.Request;
-        if (!IsAllowedHost(request.Headers["Host"], Port))
+        if (request.Method != "GET")
         {
-            Write(context, 421, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_host", "host not allowed")));
+            await WriteAsync(context, 405, "application/json", Ops.Serialize(ErrorEnvelope.Of("read_only", "GET only"))).ConfigureAwait(false);
             return;
         }
 
-        if (request.Url?.AbsolutePath == "/mcp")
-        {
-            await mcp.HandleAsync(context, shutdown.Token).ConfigureAwait(false);
-            return;
-        }
-
-        if (request.HttpMethod != "GET")
-        {
-            Write(context, 405, "application/json", Ops.Serialize(ErrorEnvelope.Of("read_only", "GET only")));
-            return;
-        }
-
-        var query = request.QueryString;
-        string? Q(string name) => string.IsNullOrEmpty(query[name]) ? null : query[name];
+        var query = request.Query;
+        string? Q(string name) => query.TryGetValue(name, out var values) && values.Count > 0 && !string.IsNullOrEmpty(values[0]) ? values[0] : null;
 
         try
         {
-            switch (request.Url?.AbsolutePath)
+            switch (request.Path.Value)
             {
                 case "/":
-                    Write(context, 200, "text/html; charset=utf-8", IndexHtml());
+                    await WriteAsync(context, 200, "text/html; charset=utf-8", IndexHtml()).ConfigureAwait(false);
                     break;
 
                 case "/api/revision":
-                    Write(context, 200, "application/json", Ops.Serialize(new RevisionResponse(store.Revision())));
+                    await WriteAsync(context, 200, "application/json", Ops.Serialize(new RevisionResponse(store.Revision()))).ConfigureAwait(false);
                     break;
 
                 case "/api/events":
@@ -450,11 +382,11 @@ public sealed class WebServer : IDisposable
                     break;
 
                 case "/api/changes":
-                    Write(context, 200, "application/json", ReadChangesPage(Q("since"), Q("limit"), Q("last"), Q("subject")));
+                    await WriteAsync(context, 200, "application/json", ReadChangesPage(Q("since"), Q("limit"), Q("last"), Q("subject"))).ConfigureAwait(false);
                     break;
 
                 case "/api/search":
-                    Write(context, 200, "application/json", Ops.Search(store, new SearchRequest
+                    await WriteAsync(context, 200, "application/json", Ops.Search(store, new SearchRequest
                     {
                         Q = Q("q"),
                         Subject = Q("subject"),
@@ -468,74 +400,68 @@ public sealed class WebServer : IDisposable
                         Direction = Q("direction"),
                         Cursor = Q("cursor"),
                         Limit = Q("limit") is { } limit ? int.Parse(limit) : null,
-                    }));
+                    })).ConfigureAwait(false);
                     break;
 
                 case "/api/compile":
                     if (Q("subject") is not { } subject)
                     {
-                        Write(context, 400, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_request", "subject is required")));
+                        await WriteAsync(context, 400, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_request", "subject is required"))).ConfigureAwait(false);
                         break;
                     }
 
-                    Write(context, 200, Q("format") == "markdown" ? "text/markdown; charset=utf-8" : "application/json", Ops.Compile(store, new CompileRequest
+                    await WriteAsync(context, 200, Q("format") == "markdown" ? "text/markdown; charset=utf-8" : "application/json", Ops.Compile(store, new CompileRequest
                     {
                         Subject = subject,
                         Budget = Q("budget") is { } budget ? int.Parse(budget) : null,
                         Depth = Q("depth"),
                         Order = Q("order"),
                         Descendants = Q("descendants") is "true" or "1" ? true : null,
-                        Needs = query.GetValues("need")?.ToList(),
+                        Needs = query.TryGetValue("need", out var needs) ? needs.Select(value => value ?? string.Empty).ToList() : null,
                         Rank = Q("recency") is { } recency
-                            ? new RankOptions { Recency = double.Parse(recency, System.Globalization.CultureInfo.InvariantCulture) }
+                            ? new RankOptions { Recency = double.Parse(recency, CultureInfo.InvariantCulture) }
                             : null,
                         Format = Q("format"),
                         BudgetMode = Q("budget_mode"),
-                    }));
+                    })).ConfigureAwait(false);
                     break;
 
                 case "/api/graph":
-                    Write(context, 200, "application/json", Ops.Graph(store, GraphRequest.FromQuery(Q("subject"), Q("depth"), Q("facts"), Q("max_nodes"))));
+                    await WriteAsync(context, 200, "application/json", Ops.Graph(store, GraphRequest.FromQuery(Q("subject"), Q("depth"), Q("facts"), Q("max_nodes")))).ConfigureAwait(false);
                     break;
 
                 case "/api/subjects":
-                    Write(context, 200, "application/json", Ops.Subjects(store));
+                    await WriteAsync(context, 200, "application/json", Ops.Subjects(store)).ConfigureAwait(false);
                     break;
 
                 case "/api/fact":
-                    Write(context, 200, "application/json", Ops.GetFact(store, Q("id") ?? throw new DossierRequestException("invalid_request", "id is required")));
+                    await WriteAsync(context, 200, "application/json", Ops.GetFact(store, Q("id") ?? throw new DossierRequestException("invalid_request", "id is required"))).ConfigureAwait(false);
                     break;
 
                 case "/app.js" or "/graph.js" or "/feed.js":
-                    Write(context, 200, "text/javascript; charset=utf-8", Asset(request.Url!.AbsolutePath));
+                    await WriteAsync(context, 200, "text/javascript; charset=utf-8", Asset(request.Path.Value!)).ConfigureAwait(false);
                     break;
 
                 default:
-                    Write(context, 404, "application/json", Ops.Serialize(ErrorEnvelope.Of("not_found", "not found")));
+                    await WriteAsync(context, 404, "application/json", Ops.Serialize(ErrorEnvelope.Of("not_found", "not found"))).ConfigureAwait(false);
                     break;
             }
         }
         catch (DossierRequestException exception)
         {
             var status = exception.Code is "subject_not_found" or "fact_not_found" ? 404 : 400;
-            Write(context, status, "application/json", Ops.Serialize(ErrorEnvelope.Of(exception.Code, exception.Message)));
+            await WriteAsync(context, status, "application/json", Ops.Serialize(ErrorEnvelope.Of(exception.Code, exception.Message))).ConfigureAwait(false);
         }
         catch (FormatException exception)
         {
-            Write(context, 400, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_request", exception.Message)));
+            await WriteAsync(context, 400, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_request", exception.Message))).ConfigureAwait(false);
         }
     }
 
-    /// <summary>
-    /// <c>GET /api/changes</c>: <c>?since=N&amp;limit=L</c> (limit defaults to 100, clamped to 1..500) or
-    /// <c>?last=L</c> (the newest L rows), optionally narrowed to one <c>subject</c>. It builds the same
-    /// <see cref="ChangesRequest"/> <see cref="Ops.Changes"/> serves over MCP and the CLI, so both
-    /// transports agree on what is valid; anything unparseable is a 400 invalid_request.
-    /// </summary>
     private string ReadChangesPage(string? since, string? limit, string? last, string? subject)
     {
-        var style = System.Globalization.NumberStyles.Integer;
-        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        var style = NumberStyles.Integer;
+        var culture = CultureInfo.InvariantCulture;
 
         int? count = null;
         if (limit is not null)
@@ -573,38 +499,29 @@ public sealed class WebServer : IDisposable
         return Ops.Changes(store, new ChangesRequest { Since = cursor, Last = newest, Limit = count, Subject = subject });
     }
 
-    /// <summary>
-    /// Server-Sent Events: a baseline <c>revision</c> event, then the journal pages behind it as
-    /// <c>changes</c> events (each carrying its own <c>id</c> so a reconnect resumes), a <c>reset</c>
-    /// when the resume point fell out of retention, and a comment keepalive while idle. The stream never
-    /// blocks the accept loop and ends quietly on any write failure.
-    /// </summary>
-    private async Task StreamEventsAsync(HttpListenerContext context)
+    private async Task StreamEventsAsync(HttpContext context)
     {
         if (Interlocked.Increment(ref openStreams) > MaxEventStreams)
         {
-            // The refused request never held a slot, so the counter stays balanced.
             Interlocked.Decrement(ref openStreams);
-            Write(context, 503, "application/json", Ops.Serialize(ErrorEnvelope.Of("busy", $"at most {MaxEventStreams} live event streams")));
+            await WriteAsync(context, 503, "application/json", Ops.Serialize(ErrorEnvelope.Of("busy", $"at most {MaxEventStreams} live event streams"))).ConfigureAwait(false);
             return;
         }
 
         try
         {
+            var request = context.Request;
             var response = context.Response;
             response.StatusCode = 200;
             response.ContentType = "text/event-stream; charset=utf-8";
-            response.SendChunked = true;
-            response.KeepAlive = true;
-            response.AddHeader("Cache-Control", "no-store");
-            response.AddHeader("Content-Security-Policy", ContentSecurityPolicy);
-            response.AddHeader("X-Content-Type-Options", "nosniff");
+            response.Headers.CacheControl = "no-store";
+            response.Headers.ContentSecurityPolicy = ContentSecurityPolicy;
+            response.Headers["X-Content-Type-Options"] = "nosniff";
 
-            var token = shutdown.Token;
-            var output = response.OutputStream;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(shutdown.Token, context.RequestAborted);
+            var token = linked.Token;
+            var output = response.Body;
 
-            // Latest value and its signal are read together, so a change between the read and the await
-            // completes the task already in hand instead of being lost.
             long sent;
             Task changed;
             lock (revisionLock)
@@ -613,12 +530,7 @@ public sealed class WebServer : IDisposable
                 changed = revisionChanged.Task;
             }
 
-            // Two watermarks: `sent` is what the revision frame last said, `journal` is how far the
-            // journal has been delivered. They only meet by accident: the journal is the resume point.
-            var journal = ReadResumePoint(context.Request, sent);
-
-            // A journal read that failed leaves rows undelivered with no revision change to announce
-            // them, so the stream retries on every wake and on every keepalive until it succeeds.
+            var journal = ReadResumePoint(request, sent);
             var journalBehind = false;
 
             await output.WriteAsync(RetryFrame, token).ConfigureAwait(false);
@@ -651,7 +563,6 @@ public sealed class WebServer : IDisposable
                     changed = revisionChanged.Task;
                 }
 
-                // A replaced store restarts the counter, so inequality is the test, not growth.
                 var advanced = current != sent;
                 if (advanced)
                 {
@@ -667,11 +578,10 @@ public sealed class WebServer : IDisposable
         }
         catch (OperationCanceledException)
         {
-            TryAbort(context.Response);
         }
-        catch (Exception exception) when (exception is IOException or HttpListenerException or ObjectDisposedException or InvalidOperationException or SocketException)
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException or InvalidOperationException or SocketException)
         {
-            TryAbort(context.Response);
+            context.Abort();
         }
         finally
         {
@@ -679,33 +589,21 @@ public sealed class WebServer : IDisposable
         }
     }
 
-    /// <summary>
-    /// The journal cursor a stream starts from: <c>Last-Event-ID</c> wins over <c>?since=</c>, and neither
-    /// means the revision the server last polled, which can be up to one poll interval old, so a fresh
-    /// stream may replay rows written in that window.
-    /// </summary>
-    private static long ReadResumePoint(HttpListenerRequest request, long current)
+    private static long ReadResumePoint(HttpRequest request, long current)
     {
         var style = NumberStyles.Integer;
         var culture = CultureInfo.InvariantCulture;
-        var header = request.Headers["Last-Event-ID"];
+        var header = request.Headers["Last-Event-ID"].ToString();
         if (long.TryParse(header, style, culture, out var resumed) && resumed >= 0)
         {
             return resumed;
         }
 
-        var since = request.QueryString["since"];
+        var query = request.Query["since"];
+        var since = query.Count > 0 ? query[0] : null;
         return long.TryParse(since, style, culture, out var fromQuery) && fromQuery >= 0 ? fromQuery : current;
     }
 
-    /// <summary>
-    /// Delivers the journal behind <paramref name="journal"/> as <c>changes</c> frames of at most
-    /// <see cref="ChangePageSize"/> rows, up to <see cref="ChangeDrainCap"/> rows per tick. More still
-    /// pending, or a resume point outside the retained window, becomes one <c>reset</c> and the cursor
-    /// jumps to the revision the frame names. A failing read skips the tick; it never ends the stream, and
-    /// the caller retries it without waiting for a new write.
-    /// </summary>
-    /// <returns>The new journal cursor, and whether a read failed so rows are still undelivered.</returns>
     private async Task<(long Journal, bool Behind)> DrainChangesAsync(Stream output, long revision, long journal, CancellationToken token)
     {
         var drained = 0;
@@ -718,7 +616,6 @@ public sealed class WebServer : IDisposable
             }
             catch (Exception)
             {
-                // A locked or missing database is a skipped tick, not a dead stream: the caller retries.
                 return (journal, true);
             }
 
@@ -759,7 +656,6 @@ public sealed class WebServer : IDisposable
         await output.FlushAsync(token).ConfigureAwait(false);
     }
 
-    /// <summary>One journal page. The <c>id</c> is the cursor to resume from, so a reconnect never repeats it.</summary>
     private static async Task WriteChangesAsync(Stream output, ChangesPage page, CancellationToken token)
     {
         var cursor = page.Next.ToString(CultureInfo.InvariantCulture);
@@ -768,7 +664,6 @@ public sealed class WebServer : IDisposable
         await output.FlushAsync(token).ConfigureAwait(false);
     }
 
-    /// <summary>Refetch everything: the resume point is meaningless, so the frame id and payload are the revision.</summary>
     private static async Task WriteResetAsync(Stream output, long revision, CancellationToken token)
     {
         var value = revision.ToString(CultureInfo.InvariantCulture);
@@ -777,24 +672,8 @@ public sealed class WebServer : IDisposable
         await output.FlushAsync(token).ConfigureAwait(false);
     }
 
-    private static void TryAbort(HttpListenerResponse response)
-    {
-        try
-        {
-            response.Abort();
-        }
-        catch (Exception exception) when (exception is ObjectDisposedException or InvalidOperationException or HttpListenerException)
-        {
-        }
-    }
-
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>
-    /// Polls the durable revision counter and wakes every open stream on a change. A locked or missing
-    /// database is not fatal: the next tick retries. Any other failure is not fatal either, or one bad
-    /// read would silently end live updates for the whole session.
-    /// </summary>
     private async Task PollRevisionAsync()
     {
         var token = shutdown.Token;
@@ -852,10 +731,6 @@ public sealed class WebServer : IDisposable
 
     private static string IndexHtml() => Asset("/");
 
-    /// <summary>
-    /// The fixed set of embedded files this server may serve: request path to logical resource name.
-    /// Nothing from the request ever reaches GetManifestResourceStream except through this map.
-    /// </summary>
     private static readonly Dictionary<string, string> Assets = new(StringComparer.Ordinal)
     {
         ["/"] = "index.html",
@@ -864,7 +739,7 @@ public sealed class WebServer : IDisposable
         ["/feed.js"] = "feed.js",
     };
 
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> AssetCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, string> AssetCache = new(StringComparer.Ordinal);
 
     private static string Asset(string path) => AssetCache.GetOrAdd(path, static key =>
     {
@@ -878,15 +753,22 @@ public sealed class WebServer : IDisposable
     private const string ContentSecurityPolicy =
         "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
-    private static void Write(HttpListenerContext context, int status, string contentType, string body)
+    private static async Task WriteAsync(HttpContext context, int status, string? contentType, string body)
     {
         var bytes = Encoding.UTF8.GetBytes(body);
-        context.Response.StatusCode = status;
-        context.Response.ContentType = contentType;
-        context.Response.ContentLength64 = bytes.Length;
-        context.Response.AddHeader("Content-Security-Policy", ContentSecurityPolicy);
-        context.Response.AddHeader("X-Content-Type-Options", "nosniff");
-        context.Response.OutputStream.Write(bytes, 0, bytes.Length);
-        context.Response.Close();
+        var response = context.Response;
+        response.StatusCode = status;
+        if (contentType is not null)
+        {
+            response.ContentType = contentType;
+        }
+
+        response.Headers.ContentSecurityPolicy = ContentSecurityPolicy;
+        response.Headers["X-Content-Type-Options"] = "nosniff";
+        response.ContentLength = bytes.Length;
+        if (bytes.Length > 0 && !HttpMethods.IsHead(context.Request.Method))
+        {
+            await response.Body.WriteAsync(bytes, context.RequestAborted).ConfigureAwait(false);
+        }
     }
 }

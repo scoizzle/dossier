@@ -55,11 +55,16 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
-    <!-- Bearer-token validation for the streamable HTTP MCP endpoint: JWT parsing, JWKS handling
-         and signature checks come from this library instead of hand-rolled crypto. -->
-    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.25.0" />
-    <!-- Transitive dependency of IdentityModel 8.25 pinned above the vulnerable 10.0.2. -->
+    <!-- The official MCP C# SDK: tools/resources registration shared by stdio and Streamable HTTP. -->
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
+    <!-- Bearer-token validation for /mcp (JWT parsing, JWKS discovery and signature checks). -->
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.16" />
+    <!-- Transitive dependency of IdentityModel pinned above the vulnerable 10.0.2. -->
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 

@@ -349,7 +349,7 @@ public sealed class WebTests
                 caught = exception;
             }
 
-            await Assert.That(caught is HttpListenerException or SocketException).IsTrue();
+            await Assert.That(caught is IOException or SocketException or HttpListenerException).IsTrue();
         }
         finally
         {

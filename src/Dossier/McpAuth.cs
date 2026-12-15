@@ -1,6 +1,11 @@
 using System.Net;
-using System.Text.Json;
-using Microsoft.IdentityModel.JsonWebTokens;
+using System.Security.Claims;
+using System.Text;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.IdentityModel.Protocols;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 
 namespace Dossier;
@@ -12,15 +17,6 @@ public sealed class McpAuthOptions
     public string Audience { get; init; } = string.Empty;
     public string? RequiredScope { get; init; }
     public string? RequiredRole { get; init; }
-
-    /// <summary>How long fetched discovery/JWKS keys are reused before a fresh fetch.</summary>
-    public TimeSpan KeyCacheDuration { get; init; } = TimeSpan.FromMinutes(5);
-
-    /// <summary>Minimum gap between forced refreshes after an unknown key id or failed validation.</summary>
-    public TimeSpan RefreshCooldown { get; init; } = TimeSpan.FromSeconds(5);
-
-    /// <summary>Test seam: use this HTTP handler when fetching discovery and JWKS.</summary>
-    public HttpMessageHandler? HttpHandler { get; init; }
 
     public string? Validate()
     {
@@ -65,21 +61,15 @@ public sealed class McpAuthOptions
         || (IPAddress.TryParse(uri.Host, out var address) && IPAddress.IsLoopback(address));
 }
 
-public sealed record McpAuthResult(bool Allowed, string? Subject, string? ErrorCode, string? ErrorDescription);
-
-public interface IMcpTokenAuthenticator
-{
-    ValueTask<McpAuthResult> AuthenticateAsync(string? authorizationHeader, CancellationToken cancellationToken);
-}
-
 /// <summary>
-/// Validates bearer JWTs with Microsoft.IdentityModel.JsonWebTokens (parsing, JWKS key parsing and
-/// signature/issuer/audience/lifetime checks are all done by the library). Discovery and JWKS are
-/// fetched from the configured issuer, cached with a TTL and refreshed with a cooldown on rotation.
-/// Any fetch/parse/configuration failure rejects the request: there is no permissive fallback.
+/// Wires Microsoft.AspNetCore.Authentication.JwtBearer for the <c>/mcp</c> endpoint: OIDC
+/// discovery/JWKS with issuer validation, scope/role checks and a typed 401 challenge.
 /// </summary>
-public sealed class McpTokenAuthenticator : IMcpTokenAuthenticator, IDisposable
+internal static class McpAuthConfiguration
 {
+    private const string ErrorCodeItem = "dossier.auth.error_code";
+    private const string ErrorDescriptionItem = "dossier.auth.error_description";
+
     private static readonly string[] ValidAlgorithms =
     [
         SecurityAlgorithms.RsaSha256,
@@ -93,314 +83,152 @@ public sealed class McpTokenAuthenticator : IMcpTokenAuthenticator, IDisposable
         SecurityAlgorithms.EcdsaSha512,
     ];
 
-    private readonly McpAuthOptions options;
-    private readonly string issuer;
-    private readonly string audience;
-    private readonly HttpClient http;
-    private readonly bool ownsHttp;
-    private readonly JsonWebTokenHandler handler = new() { MapInboundClaims = false };
-    private readonly SemaphoreSlim refreshGate = new(1, 1);
-    private readonly object keyLock = new();
-
-    private List<SecurityKey> keys = new();
-    private DateTimeOffset fetchedAt = DateTimeOffset.MinValue;
-    private DateTimeOffset lastForcedAttemptAt = DateTimeOffset.MinValue;
-    private string? jwksUri;
-
-    public McpTokenAuthenticator(McpAuthOptions options)
+    public static void AddMcpAuth(IServiceCollection services, McpAuthOptions auth)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        var error = options.Validate();
+        ArgumentNullException.ThrowIfNull(auth);
+        var error = auth.Validate();
         if (error is not null)
         {
             throw new InvalidOperationException(error);
         }
 
-        this.options = options;
-        issuer = options.Issuer.Trim().TrimEnd('/');
-        audience = options.Audience.Trim();
-        if (options.HttpHandler is not null)
-        {
-            http = new HttpClient(options.HttpHandler, disposeHandler: false)
+        var issuer = auth.Issuer.Trim().TrimEnd('/');
+        var audience = auth.Audience.Trim();
+        var issuerUri = new Uri(issuer);
+        var metadataAddress = issuer + "/.well-known/openid-configuration";
+        var requireHttps = issuerUri.Scheme == "https";
+        var httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+        var retriever = new HttpDocumentRetriever(httpClient) { RequireHttps = requireHttps };
+        var configurationManager = new ConfigurationManager<OpenIdConnectConfiguration>(
+            metadataAddress,
+            new OpenIdConnectConfigurationRetriever(),
+            retriever,
+            new IssuerConfigurationValidator(issuer));
+
+        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(JwtBearerDefaults.AuthenticationScheme, options =>
             {
-                Timeout = TimeSpan.FromSeconds(10),
-            };
-            ownsHttp = true;
-        }
-        else
-        {
-            http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
-            ownsHttp = true;
-        }
-    }
-
-    public void Dispose()
-    {
-        if (ownsHttp)
-        {
-            http.Dispose();
-        }
-
-        refreshGate.Dispose();
-    }
-
-    public async ValueTask<McpAuthResult> AuthenticateAsync(string? authorizationHeader, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(authorizationHeader))
-        {
-            return new McpAuthResult(false, null, null, "bearer token required");
-        }
-
-        var text = authorizationHeader.Trim();
-        const string Prefix = "Bearer ";
-        if (!text.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
-        {
-            return new McpAuthResult(false, null, "invalid_request", "authorization must use the Bearer scheme");
-        }
-
-        var token = text[Prefix.Length..].Trim();
-        if (token.Length == 0 || token.Any(char.IsWhiteSpace))
-        {
-            return new McpAuthResult(false, null, "invalid_token", "malformed bearer token");
-        }
-
-        if (!handler.CanReadToken(token))
-        {
-            return new McpAuthResult(false, null, "invalid_token", "malformed bearer token");
-        }
-
-        string? kid = null;
-        try
-        {
-            kid = handler.ReadJsonWebToken(token).Kid;
-        }
-        catch (Exception)
-        {
-            return new McpAuthResult(false, null, "invalid_token", "malformed bearer token");
-        }
-
-        List<SecurityKey> current;
-        try
-        {
-            current = await GetKeysAsync(forceRefresh: false, cancellationToken).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            return new McpAuthResult(false, null, "invalid_token", "token signing keys unavailable");
-        }
-
-        var result = await ValidateAsync(token, current).ConfigureAwait(false);
-        var shouldRefresh = !result.IsValid
-            && (kid is null || !current.Any(key => key.KeyId == kid) || LastForcedRefreshExpired());
-        if (shouldRefresh)
-        {
-            try
-            {
-                var refreshed = await GetKeysAsync(forceRefresh: true, cancellationToken).ConfigureAwait(false);
-                if (!ReferenceEquals(refreshed, current) && refreshed.Count > 0)
+                options.Authority = issuer;
+                options.MetadataAddress = metadataAddress;
+                options.Audience = audience;
+                options.RequireHttpsMetadata = requireHttps;
+                options.MapInboundClaims = false;
+                options.SaveToken = false;
+                options.RefreshOnIssuerKeyNotFound = true;
+                options.ConfigurationManager = configurationManager;
+                options.TokenValidationParameters = new TokenValidationParameters
                 {
-                    result = await ValidateAsync(token, refreshed).ConfigureAwait(false);
-                }
-            }
-            catch (Exception)
-            {
-                // Fail closed: keep the failed validation result.
-            }
+                    ValidateIssuer = true,
+                    ValidIssuer = issuer,
+                    ValidateAudience = true,
+                    ValidAudience = audience,
+                    ValidateLifetime = true,
+                    RequireExpirationTime = true,
+                    RequireSignedTokens = true,
+                    ValidateIssuerSigningKey = true,
+                    ValidAlgorithms = ValidAlgorithms,
+                    ClockSkew = TimeSpan.FromMinutes(1),
+                };
+                options.Events = new JwtBearerEvents
+                {
+                    OnTokenValidated = context =>
+                    {
+                        ValidateClaims(context, auth);
+                        return Task.CompletedTask;
+                    },
+                    OnChallenge = ChallengeAsync,
+                };
+            });
+    }
+
+    private static void ValidateClaims(TokenValidatedContext context, McpAuthOptions auth)
+    {
+        var principal = context.Principal;
+        var identity = principal?.Identity as ClaimsIdentity;
+        if (principal is null || identity is null)
+        {
+            context.HttpContext.Items[ErrorCodeItem] = "invalid_token";
+            context.HttpContext.Items[ErrorDescriptionItem] = "token has no claims";
+            context.Fail("token has no claims");
+            return;
         }
 
-        if (!result.IsValid)
+        if (auth.RequiredScope is { } requiredScope && !HasScope(identity.Claims, requiredScope.Trim()))
         {
-            return new McpAuthResult(false, null, "invalid_token", "token validation failed");
+            context.HttpContext.Items[ErrorCodeItem] = "insufficient_scope";
+            context.HttpContext.Items[ErrorDescriptionItem] = "required scope missing";
+            context.Fail("required scope missing");
+            return;
         }
 
-        var identity = result.ClaimsIdentity;
-        if (identity is null)
+        if (auth.RequiredRole is { } requiredRole && !HasRole(identity.Claims, requiredRole.Trim()))
         {
-            return new McpAuthResult(false, null, "invalid_token", "token has no claims");
-        }
-
-        if (options.RequiredScope is { } requiredScope
-            && !HasScope(identity.Claims, requiredScope.Trim()))
-        {
-            return new McpAuthResult(false, null, "insufficient_scope", "required scope missing");
-        }
-
-        if (options.RequiredRole is { } requiredRole
-            && !HasRole(identity.Claims, requiredRole.Trim()))
-        {
-            return new McpAuthResult(false, null, "invalid_token", "required role missing");
+            context.HttpContext.Items[ErrorCodeItem] = "invalid_token";
+            context.HttpContext.Items[ErrorDescriptionItem] = "required role missing";
+            context.Fail("required role missing");
+            return;
         }
 
         var subject = identity.FindFirst("sub")?.Value
             ?? identity.FindFirst("client_id")?.Value
             ?? identity.Name;
-        return new McpAuthResult(true, subject, null, null);
+        if (!string.IsNullOrEmpty(subject))
+        {
+            System.Diagnostics.Activity.Current?.SetTag("enduser.id", subject);
+        }
     }
 
-    private bool LastForcedRefreshExpired()
+    private static async Task ChallengeAsync(JwtBearerChallengeContext context)
     {
-        lock (keyLock)
+        context.HandleResponse();
+        var items = context.HttpContext.Items;
+        var code = items[ErrorCodeItem] as string;
+        var description = items[ErrorDescriptionItem] as string;
+        if (code is null)
         {
-            return DateTimeOffset.UtcNow - lastForcedAttemptAt >= options.RefreshCooldown;
+            var header = context.Request.Headers.Authorization.ToString();
+            if (string.IsNullOrEmpty(header))
+            {
+                description = "bearer token required";
+            }
+            else if (!header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+            {
+                code = "invalid_request";
+                description = "authorization must use the Bearer scheme";
+            }
+            else if (context.AuthenticateFailure is not null)
+            {
+                code = "invalid_token";
+                description = "token validation failed";
+            }
+            else
+            {
+                code = "invalid_token";
+                description = "malformed bearer token";
+            }
         }
+
+        var challenge = new StringBuilder("Bearer realm=\"dossier\"");
+        if (code is { } errorCode)
+        {
+            challenge.Append(", error=\"").Append(Escape(errorCode)).Append('"');
+        }
+
+        if (description is { } errorDescription)
+        {
+            challenge.Append(", error_description=\"").Append(Escape(errorDescription)).Append('"');
+        }
+
+        context.Response.StatusCode = 401;
+        context.Response.Headers["WWW-Authenticate"] = challenge.ToString();
+        context.Response.ContentType = "application/json; charset=utf-8";
+        await context.Response.WriteAsync(Ops.Serialize(ErrorEnvelope.Of(code ?? "unauthorized", description ?? "authentication required"))).ConfigureAwait(false);
     }
 
-    private async Task<TokenValidationResult> ValidateAsync(string token, List<SecurityKey> signingKeys)
-    {
-        var parameters = new TokenValidationParameters
-        {
-            ValidateIssuer = true,
-            ValidIssuer = issuer,
-            ValidateAudience = true,
-            ValidAudience = audience,
-            ValidateLifetime = true,
-            RequireExpirationTime = true,
-            RequireSignedTokens = true,
-            ValidateIssuerSigningKey = true,
-            IssuerSigningKeys = signingKeys.ToArray(),
-            ValidAlgorithms = ValidAlgorithms,
-            ClockSkew = TimeSpan.FromMinutes(1),
-        };
-        return await handler.ValidateTokenAsync(token, parameters).ConfigureAwait(false);
-    }
+    private static string Escape(string value) =>
+        value.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\"", "\\\"", StringComparison.Ordinal);
 
-    private async Task<List<SecurityKey>> GetKeysAsync(bool forceRefresh, CancellationToken cancellationToken)
-    {
-        List<SecurityKey> snapshot;
-        lock (keyLock)
-        {
-            snapshot = keys;
-            if (!forceRefresh && snapshot.Count > 0 && DateTimeOffset.UtcNow - fetchedAt < options.KeyCacheDuration)
-            {
-                return snapshot;
-            }
-
-            if (forceRefresh && snapshot.Count > 0 && DateTimeOffset.UtcNow - lastForcedAttemptAt < options.RefreshCooldown)
-            {
-                return snapshot;
-            }
-        }
-
-        await refreshGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            lock (keyLock)
-            {
-                snapshot = keys;
-                var now = DateTimeOffset.UtcNow;
-                if (!forceRefresh && snapshot.Count > 0 && now - fetchedAt < options.KeyCacheDuration)
-                {
-                    return snapshot;
-                }
-
-                if (forceRefresh && snapshot.Count > 0 && now - lastForcedAttemptAt < options.RefreshCooldown)
-                {
-                    return snapshot;
-                }
-            }
-
-            try
-            {
-                var fresh = await FetchKeysAsync(cancellationToken).ConfigureAwait(false);
-                lock (keyLock)
-                {
-                    keys = fresh;
-                    fetchedAt = DateTimeOffset.UtcNow;
-                    if (forceRefresh)
-                    {
-                        lastForcedAttemptAt = fetchedAt;
-                    }
-
-                    return fresh;
-                }
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                lock (keyLock)
-                {
-                    if (forceRefresh)
-                    {
-                        lastForcedAttemptAt = DateTimeOffset.UtcNow;
-                    }
-                }
-
-                Console.Error.WriteLine($"warning: MCP token signing keys could not be fetched: {exception.GetType().Name}");
-                throw;
-            }
-        }
-        finally
-        {
-            refreshGate.Release();
-        }
-    }
-
-    private async Task<List<SecurityKey>> FetchKeysAsync(CancellationToken cancellationToken)
-    {
-        var jwksUrl = jwksUri;
-        if (string.IsNullOrEmpty(jwksUrl))
-        {
-            var discoveryUrl = issuer + "/.well-known/openid-configuration";
-            var document = await FetchJsonAsync(discoveryUrl, cancellationToken).ConfigureAwait(false);
-            using (document)
-            {
-                var root = document.RootElement;
-                if (!root.TryGetProperty("issuer", out var issuerClaim)
-                    || issuerClaim.ValueKind != JsonValueKind.String
-                    || !string.Equals(issuerClaim.GetString()?.TrimEnd('/'), issuer, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException("OIDC discovery issuer does not match the configured issuer");
-                }
-
-                if (!root.TryGetProperty("jwks_uri", out var jwksClaim)
-                    || jwksClaim.ValueKind != JsonValueKind.String
-                    || !Uri.TryCreate(jwksClaim.GetString(), UriKind.Absolute, out var parsed)
-                    || parsed.Scheme is not ("https" or "http")
-                    || (parsed.Scheme == "http" && !McpAuthOptions.IsLoopbackHost(parsed)))
-                {
-                    throw new InvalidOperationException("OIDC discovery returned an invalid jwks_uri");
-                }
-
-                jwksUri = parsed.AbsoluteUri;
-                jwksUrl = jwksUri;
-            }
-        }
-
-        var keysJson = await FetchJsonAsync(jwksUrl!, cancellationToken).ConfigureAwait(false);
-        using (keysJson)
-        {
-            var set = new JsonWebKeySet(keysJson.RootElement.GetRawText());
-            var signingKeys = set.GetSigningKeys()
-                .Where(key => key is not SymmetricSecurityKey)
-                .ToList();
-            if (signingKeys.Count == 0)
-            {
-                throw new InvalidOperationException("JWKS contained no usable asymmetric signing keys");
-            }
-
-            return signingKeys;
-        }
-    }
-
-    private async Task<JsonDocument> FetchJsonAsync(string url, CancellationToken cancellationToken)
-    {
-        using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new HttpRequestException($"HTTP {(int)response.StatusCode} fetching {url}");
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using var reader = new StreamReader(stream);
-        var text = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
-        if (text.Length > 1024 * 1024)
-        {
-            throw new InvalidOperationException("metadata response too large");
-        }
-
-        return JsonDocument.Parse(text);
-    }
-
-    private static bool HasScope(IEnumerable<System.Security.Claims.Claim> claims, string required)
+    private static bool HasScope(IEnumerable<Claim> claims, string required)
     {
         foreach (var claim in claims)
         {
@@ -421,7 +249,7 @@ public sealed class McpTokenAuthenticator : IMcpTokenAuthenticator, IDisposable
         return false;
     }
 
-    private static bool HasRole(IEnumerable<System.Security.Claims.Claim> claims, string required)
+    private static bool HasRole(IEnumerable<Claim> claims, string required)
     {
         foreach (var claim in claims)
         {
@@ -437,5 +265,31 @@ public sealed class McpTokenAuthenticator : IMcpTokenAuthenticator, IDisposable
         }
 
         return false;
+    }
+
+    private sealed class IssuerConfigurationValidator(string expectedIssuer) : IConfigurationValidator<OpenIdConnectConfiguration>
+    {
+        public ConfigurationValidationResult Validate(OpenIdConnectConfiguration configuration)
+        {
+            if (!string.Equals(configuration.Issuer?.TrimEnd('/'), expectedIssuer, StringComparison.Ordinal))
+            {
+                return new ConfigurationValidationResult
+                {
+                    Succeeded = false,
+                    ErrorMessage = "OIDC discovery issuer does not match the configured issuer",
+                };
+            }
+
+            if (!configuration.SigningKeys.Any(key => key is not SymmetricSecurityKey))
+            {
+                return new ConfigurationValidationResult
+                {
+                    Succeeded = false,
+                    ErrorMessage = "JWKS contained no usable asymmetric signing keys",
+                };
+            }
+
+            return new ConfigurationValidationResult { Succeeded = true };
+        }
     }
 }

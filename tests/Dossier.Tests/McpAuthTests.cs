@@ -8,8 +8,8 @@ namespace Dossier.Tests;
 
 public sealed class McpAuthTests
 {
-    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response) =>
-        JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.Clone();
+    private static Task<JsonElement> JsonAsync(HttpResponseMessage response) =>
+        TestMcpHttp.ReadJsonAsync(response);
 
     private static string? Challenge(HttpResponseMessage response) =>
         response.Headers.TryGetValues("WWW-Authenticate", out var values) ? string.Join(",", values) : null;
@@ -63,15 +63,15 @@ public sealed class McpAuthTests
         {
             var response = await http.SendAsync(init);
             await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            await Assert.That(response.Headers.Contains("Mcp-Session-Id")).IsFalse();
             var body = await JsonAsync(response);
             await Assert.That(body.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString()).IsEqualTo("dossier");
-            var sessionId = response.Headers.GetValues("Mcp-Session-Id").Single();
 
-            // GET and DELETE require the same bearer token.
-            await ExpectRejected(TestMcpHttp.Request(HttpMethod.Get, sessionId, accept: "text/event-stream"));
-            await ExpectRejected(TestMcpHttp.Request(HttpMethod.Delete, sessionId));
+            // GET and DELETE on the protected endpoint require the same bearer token.
+            await ExpectRejected(TestMcpHttp.Request(HttpMethod.Get, accept: "text/event-stream"));
+            await ExpectRejected(TestMcpHttp.Request(HttpMethod.Delete));
 
-            using var ping = TestMcpHttp.Post(TestMcpHttp.CallBody(2, "ping"), sessionId, authorization: "Bearer " + valid);
+            using var ping = TestMcpHttp.Post(TestMcpHttp.CallBody(2, "ping"), authorization: "Bearer " + valid);
             var pingResponse = await http.SendAsync(ping);
             await Assert.That((int)pingResponse.StatusCode).IsEqualTo(200);
         }
@@ -146,6 +146,36 @@ public sealed class McpAuthTests
             var response = await mismatchHttp.SendAsync(request);
             await Assert.That((int)response.StatusCode).IsEqualTo(401);
         }
+
+        using var discoveryDb = new TempDb();
+        using var discoveryOidc = new OidcTestServer(withKey: false);
+        discoveryOidc.AddKey(mismatchKey);
+        discoveryOidc.FailDiscovery = true;
+        var discoveryOptions = new WebServerOptions
+        {
+            Auth = new McpAuthOptions { Issuer = discoveryOidc.Issuer, Audience = "dossier" },
+        };
+        using var discoveryServer = await TestServers.StartAsync(discoveryDb.Store, options: discoveryOptions);
+        using var discoveryHttp = TestMcpHttp.Client(discoveryServer);
+        using (var request = TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + discoveryOidc.Sign(mismatchKey)))
+        {
+            var response = await discoveryHttp.SendAsync(request);
+            await Assert.That((int)response.StatusCode).IsEqualTo(401);
+        }
+
+        using var emptyDb = new TempDb();
+        using var emptyOidc = new OidcTestServer(withKey: false);
+        var emptyOptions = new WebServerOptions
+        {
+            Auth = new McpAuthOptions { Issuer = emptyOidc.Issuer, Audience = "dossier" },
+        };
+        using var emptyServer = await TestServers.StartAsync(emptyDb.Store, options: emptyOptions);
+        using var emptyHttp = TestMcpHttp.Client(emptyServer);
+        using (var request = TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + emptyOidc.Sign(mismatchKey)))
+        {
+            var response = await emptyHttp.SendAsync(request);
+            await Assert.That((int)response.StatusCode).IsEqualTo(401);
+        }
     }
 
     [Test]
@@ -182,14 +212,29 @@ public sealed class McpAuthTests
 
         await Assert.That(oidc.JwksRequests).IsEqualTo(1);
 
+        var beforeRotation = oidc.JwksRequests;
         oidc.SetKeys(key2);
-        using (var rotated = TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + oidc.Sign(key2)))
+        var rotatedToken = oidc.Sign(key2);
+        using (var rotated = TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + rotatedToken))
         {
-            var response = await http.SendAsync(rotated);
-            await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            using var response = await http.SendAsync(rotated);
+            if ((int)response.StatusCode != 200)
+            {
+                // JwtBearer refreshes an unknown signing key asynchronously, so a request that
+                // arrives before the background refresh completes may still get 401.
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(5);
+                while (oidc.JwksRequests <= beforeRotation && DateTime.UtcNow < deadline)
+                {
+                    await Task.Delay(20);
+                }
+
+                using var retry = TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + rotatedToken);
+                using var retried = await http.SendAsync(retry);
+                await Assert.That((int)retried.StatusCode).IsEqualTo(200);
+            }
         }
 
-        await Assert.That(oidc.JwksRequests).IsGreaterThan(1);
+        await Assert.That(oidc.JwksRequests).IsGreaterThan(beforeRotation);
     }
 
     [Test]
@@ -209,17 +254,7 @@ public sealed class McpAuthTests
         };
         foreach (var invalid in invalidOptions)
         {
-            Exception? caught = null;
-            try
-            {
-                _ = new McpTokenAuthenticator(invalid);
-            }
-            catch (Exception exception)
-            {
-                caught = exception;
-            }
-
-            await Assert.That(caught is InvalidOperationException).IsTrue();
+            await Assert.That(invalid.Validate()).IsNotNull();
         }
 
         Exception? refused = null;

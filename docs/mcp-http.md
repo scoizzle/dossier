@@ -1,6 +1,6 @@
 # MCP over Streamable HTTP
 
-`dossier serve` mounts the same MCP server that `dossier mcp` serves over stdio at `/mcp` on the HTTP host. It speaks the MCP 2025-06-18 Streamable HTTP transport and keeps accepting the protocol versions `2025-06-18`, `2025-03-26` and `2024-11-05`. Every JSON-RPC method still runs through the single transport-neutral `McpServer.Handle` implementation; the HTTP layer only owns sessions, SSE framing/replay, authentication and tracing. The web UI and its `/api/*` routes are unchanged.
+`dossier serve` runs on ASP.NET Core Kestrel (`WebApplication.CreateSlimBuilder`, Native AOT) and mounts the same MCP server that `dossier mcp` serves over stdio at `/mcp`. Both transports are registered once on the official C# MCP SDK (`ModelContextProtocol` / `ModelContextProtocol.AspNetCore` 2.4.1): one shared set of tools, resources, descriptions and input schemas. The HTTP endpoint uses SDK **stateless** Streamable HTTP (`HttpServerSessionMode.Stateless`): there are no MCP sessions, no `Mcp-Session-Id` header, no event store, no replay buffer and no `GET`/`DELETE` session lifecycle. Any request can go to any replica.
 
 Back to the [README](../README.md). The stdio surface and the rest of the CLI are in [cli](cli.md).
 
@@ -8,35 +8,15 @@ Back to the [README](../README.md). The stdio surface and the rest of the CLI ar
 
 | Request | What it does |
 | --- | --- |
-| `POST /mcp` | Accepts one JSON-RPC request or notification. Requires `Content-Type: application/json` (`415` otherwise) and an `Accept` header that allows `application/json` or `text/event-stream` (`406` otherwise). A request that accepts `text/event-stream` (including `Accept: application/json, text/event-stream`) gets one SSE response event whose `id` is replayable; otherwise the response is a single JSON body (`application/json`). A notification (no `id`) gets `202 Accepted` with an empty body. |
-| `GET /mcp` | Opens a long-lived SSE stream (`text/event-stream`; `Accept` must allow it, else `406`) for server-to-client messages. The stream starts with a `: connected` comment and sends `: keepalive` comments while idle. |
-| `DELETE /mcp` | Ends the session and closes any SSE stream on it. Returns `200`; an unknown session is `404`. |
+| `POST /mcp` | Accepts one JSON-RPC request or notification. Requires `Content-Type: application/json` (`415` otherwise) and an `Accept` header that allows both `application/json` and `text/event-stream` (`406` otherwise; send `Accept: application/json, text/event-stream`). Responses are Streamable HTTP SSE frames (`text/event-stream`, `event: message`, one `data: <json>` line); a notification (no `id`) gets `202 Accepted` with an empty body. |
+| `GET /mcp`, `DELETE /mcp`, other verbs | Not part of the stateless transport; `405 Method Not Allowed` with `Allow: POST`. |
 
-Session and header rules:
+Stateless rules:
 
-- An `initialize` request creates a new in-memory session and returns its id in the `Mcp-Session-Id` response header. Every later `POST`, `GET` and `DELETE` must carry that header. A missing header is `400` (`missing_session`); an unknown, expired or deleted session is `404` (`session_not_found`).
-- The `MCP-Protocol-Version` header is validated on requests after `initialize`: if present it must be one of the three supported versions, otherwise `400` (`unsupported_protocol_version`). For compatibility with older clients it may be omitted.
-- `Accept` matching is simple: absent or `*/*` accepts both response types; `application/json` requests JSON; `text/event-stream` requests SSE; media ranges with `q=0` are ignored.
-- JSON-RPC errors return the normal MCP error object. Malformed JSON and non-object JSON are `400` with the core's `-32700` / `-32600` response; an unsupported HTTP verb on `/mcp` is `405` with `Allow: GET, POST, DELETE`.
-- Requests inside one session may run concurrently. Each session has its own `McpServer` (so `clientInfo.name` provenance is per-session), and the session replay log, session registry and shared MCP server state are thread-safe.
-- `Last-Event-ID` on `GET /mcp` resumes from a buffered event id. Every SSE response event has `id: <n>`, `event: message` and one-line `data: <json>`; ids increase monotonically per session. With `Last-Event-ID: 0` the server replays everything still retained; with no header the GET stream starts at the current tail and receives only new server events.
-
-## Sessions and resumption limits
-
-Sessions live only in process memory. This is a single-process deployment feature: multiple replicas need **sticky routing by `Mcp-Session-Id`** (route every request for a session, including the `GET` SSE stream and `DELETE`, to the same replica). If a request lands on another replica it gets `404 session_not_found` and the client must `initialize` again. There is no shared session store and no cluster coordination.
-
-| Limit | Default | Notes |
-| --- | --- | --- |
-| Session idle timeout | 30 minutes | A session with no request, SSE event or keepalive for this long is closed. Server configuration uses the same defaults. |
-| Background cleanup | 1 minute | Expired sessions are discovered lazily too; the background sweep emits the session-close span and frees memory. |
-| Active sessions | 1,024 | A new `initialize` past the cap gets `503 busy`. |
-| Request body | 1 MiB | Larger bodies get `413 payload_too_large`. |
-| SSE keepalive | 15 seconds | Idle `GET /mcp` streams write a comment; an open stream also refreshes the session's idle clock. |
-| Replay buffer count | 256 events | Oldest events are dropped first. |
-| Replay buffer bytes | 1 MiB | UTF-8 payload bytes of the `data` (the JSON-RPC message). |
-| Replay buffer age | 5 minutes | Events older than this are pruned whenever a new event is appended to the buffer. |
-
-If `Last-Event-ID` points before the oldest retained event, replay returns only the events still in the buffer (there is no reset frame on `/mcp`); the client must reconcile from the next state read or re-initialize. The buffer stores events that were sent over SSE for the session (streamed `POST` responses and any future server-initiated messages). `POST` responses returned as plain JSON are not added to the replay log. A `DELETE` or idle expiry closes open SSE streams and clears the session.
+- An `initialize` request works for older protocol revisions (`2025-06-18`, `2025-03-26`, `2024-11-05`) and returns `serverInfo.name` `dossier`, the build version and the instructions text; it does not create server state and no session header is returned. Newer SDK revisions use the handshake-free per-request metadata path.
+- `tools/list`, `tools/call`, `resources/list`, `resources/templates/list` and `resources/read` work on independent requests with no session header and no prior `initialize` on the same connection.
+- Malformed JSON gets a JSON-RPC error response (`-32600` from the SDK's HTTP handler); unsupported methods, unknown tools and invalid parameters return normal JSON-RPC errors. Tool-level failures (`fact_not_found`, invalid arguments, and so on) are returned inside a successful `tools/call` result with `isError: true`.
+- Each request builds its own stateless MCP session on the shared server registration, so concurrent requests are independent. `clientInfo.name` provenance applies while a session exists (stdio); a later stateless HTTP request has no initialize memory and uses `DOSSIER_AGENT` / `mcp-client`.
 
 ## Bearer-token authentication
 
@@ -51,45 +31,35 @@ Configure it with CLI flags or environment variables on `dossier serve`:
 | `--required-scope <scope>` | `DOSSIER_MCP_REQUIRED_SCOPE` | Optional. The token must carry this scope in `scope` (space-separated string) or `scp`. |
 | `--required-role <role>` | `DOSSIER_MCP_REQUIRED_ROLE` | Optional. The token must carry this role in `role` or `roles`. |
 
-Auth is enabled as soon as any of those settings is present (flags override environment variables). Both issuer and audience are then required; a partial or invalid configuration refuses to start rather than falling back to unauthenticated mode. Any missing, malformed, expired, wrong-issuer, wrong-audience, wrong-signature, wrong-scope or wrong-role token gets `401` with a `WWW-Authenticate: Bearer realm="dossier", ...` challenge (and `error`/`error_description` when applicable). Discovery/JWKS fetch failures, metadata whose `issuer` does not match the configured issuer, or a JWKS with no usable asymmetric keys reject the request (`401`): there is no fail-open path.
+Auth is enabled as soon as any of those settings is present (flags override environment variables). Both issuer and audience are then required; a partial or invalid configuration refuses to start rather than falling back to unauthenticated mode. When auth is configured every request to `/mcp` requires a valid bearer token; any missing, malformed, expired, wrong-issuer, wrong-audience, wrong-signature, wrong-scope or wrong-role token gets `401` with a `WWW-Authenticate: Bearer realm="dossier", ...` challenge (with `error`/`error_description` when applicable). The web UI and `/api/*` remain unauthenticated.
 
-Token parsing, JWK parsing and signature/issuer/audience/lifetime validation use `Microsoft.IdentityModel.JsonWebTokens` (8.25.0) with `Microsoft.Bcl.Cryptography` pinned at 10.0.16; Dossier does not hand-roll JWT verification. Accepted algorithms are RS256/384/512, PS256/384/512 and ES256/384/512. Discovery and signing keys are cached for 5 minutes; a token naming an unknown `kid` (rotation) or a failed validation triggers a forced refresh, rate-limited by a 5-second cooldown. Tokens and `Authorization` headers are never logged, traced or stored.
+Validation is Microsoft.AspNetCore.Authentication.JwtBearer 10.0.16 (with `Microsoft.Bcl.Cryptography` pinned at 10.0.16), using OIDC discovery and JWKS with the metadata `issuer` checked against the configured issuer and at least one asymmetric signing key required. Accepted algorithms are RS256/384/512, PS256/384/512 and ES256/384/512. Discovery and signing keys are cached by the JwtBearer configuration manager and refreshed when a token names an unknown `kid` (rotation). Discovery/JWKS fetch failures, metadata whose `issuer` does not match, or a JWKS with no usable asymmetric keys reject the request (`401`): there is no fail-open path. Tokens and `Authorization` headers are never logged, traced or stored.
 
-Binding stays loopback (`127.0.0.1`, plus `localhost` under the same rules as the web UI) by default. `--bind <IP>` selects another bind address. Binding to any non-loopback address without bearer authentication is refused at startup with a clear error; with auth configured, `/mcp` and the web UI are served on that address (the `Host` header loopback guard applies only to loopback binds). `--bind` accepts an IP address, not a hostname.
+Binding stays loopback (`127.0.0.1`, plus `localhost` when it resolves only to bindable loopback addresses) by default. `--bind <IP>` selects another bind address. Binding to any non-loopback address without bearer authentication is refused at startup with a clear error; with auth configured, `/mcp` and the web UI are served on that address. The `Host` header loopback guard applies only to loopback binds. `--bind` accepts an IP address, not a hostname.
 
 ## Telemetry
 
-Dossier creates one `ActivitySource`:
+Spans come from the official instrumentation rather than custom Dossier spans:
 
-- name `Dossier`, version `AppVersion.Current` (the build version, e.g. `0.1.0`).
+- `Experimental.ModelContextProtocol` (the MCP SDK): server spans for JSON-RPC methods and `tools/call` (with `gen_ai.tool.name`, `mcp.method.name`, `jsonrpc.request.id` and similar safe attributes).
+- `Microsoft.AspNetCore`: inbound HTTP request spans from Kestrel/ASP.NET Core hosting, continuing an incoming W3C `traceparent`/`tracestate`.
+- `Dossier` (if any remaining Dossier source emits a span; the custom HTTP/MCP/session spans were removed).
 
-Instrumentation:
+Enable stderr span output with `DOSSIER_TRACE=1` (also `true` or `yes`). The opt-in `ActivityListener` listens to those three source names and writes only allowlisted tag keys to stderr; stdout remains free of anything except protocol messages for `dossier mcp` stdio mode. An authenticated request records only the token's non-secret subject (or `client_id`) on the inbound HTTP span as `enduser.id`.
 
-- Every inbound HTTP request is an `ActivityKind.Server` span named `<METHOD> <path>` (no query string), with standard HTTP attributes (`http.request.method`, `url.path`, `url.scheme`, `server.address`, `server.port`, `http.route`, `network.protocol.version`, `client.address`, `http.response.status_code`). Incoming W3C `traceparent` / `tracestate` headers are parsed into the parent `ActivityContext`, so the span continues the caller's trace.
-- Each MCP JSON-RPC method is an internal span `mcp.<method>` with `mcp.method.name`, `rpc.system`, `rpc.jsonrpc.version` and `jsonrpc.request.id` (when the id is a scalar). Notification methods are spanned too.
-- `tools/call` adds an internal `mcp.tool` span with `mcp.tool.name` (the tool name), parented under the method span.
-- Session create is `mcp.session.create`, session close is `mcp.session.close` (with `mcp.session.close_reason`: `client_delete`, `idle_timeout`, `server_shutdown`, `initialize_failed` or `closed`), and the GET SSE stream lifetime is `mcp.sse.stream`. All carry `mcp.session.id`; the SSE span also records `mcp.sse.events_sent` and `mcp.sse.resumed_from` when resuming.
-- Errors set `ActivityStatusCode.Error` and add an `exception` event with a safe `exception.type` and generic message. The instrumentation never records fact text, query text, tool arguments or results, bearer tokens or `Authorization` headers. An authenticated request records only the token's non-secret subject (or `client_id`) on the inbound HTTP span as `enduser.id`.
-
-Enable stderr span output with `DOSSIER_TRACE=1` (also `true` or `yes`). Spans are written to stderr only; stdout remains free of anything except protocol messages for `dossier mcp` stdio mode. `DOSSIER_TRACE` is opt-in; without it only an attached `ActivityListener` sees the spans. The stderr writer prints only the HTTP/MCP/exception attributes listed above.
+The SDK and ASP.NET Core spans do not record fact text, query text, tool arguments or results, bearer tokens or `Authorization` headers. A test collects spans from all three sources for HTTP tool calls (including errors) and auth and asserts no span tag or event carries any of that data. If a future SDK tag were added with such data, the stderr writer's tag allowlist keeps it off stderr and the same redaction test covers the in-memory span data.
 
 ## Quick smoke
 
 ```sh
 DOSSIER_DB=./dossier.db dossier serve --port 8787 &
 curl -sS -D - -X POST http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
   --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
-# copy the Mcp-Session-Id response header into $SID
 curl -sS -X POST http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' -H 'Accept: application/json' \
-  -H "Mcp-Session-Id: $SID" -H 'MCP-Protocol-Version: 2025-06-18' \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
   --data '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
-curl -sS -N -X POST http://127.0.0.1:8787/mcp \
-  -H 'Content-Type: application/json' -H 'Accept: text/event-stream' \
-  -H "Mcp-Session-Id: $SID" -H 'MCP-Protocol-Version: 2025-06-18' \
-  --data '{"jsonrpc":"2.0","id":3,"method":"ping"}'
-curl -sS -N http://127.0.0.1:8787/mcp \
-  -H 'Accept: text/event-stream' -H "Mcp-Session-Id: $SID" -H 'Last-Event-ID: 0'
-curl -sS -X DELETE http://127.0.0.1:8787/mcp -H "Mcp-Session-Id: $SID"
+curl -sS -X POST http://127.0.0.1:8787/mcp \
+  -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+  --data '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"q":"alpha"}}}'
 ```

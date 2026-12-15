@@ -95,6 +95,37 @@ public sealed class McpTests
     }
 
     [Test]
+    public async Task Mcp_InitializeNegotiatesUnsupportedVersionAndEchoesSupportedVersions()
+    {
+        using var db = new TempDb();
+        foreach (var version in new[] { "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" })
+        {
+            using var child = new McpChild(db.DbPath);
+            var init = await child.Call("initialize", new
+            {
+                protocolVersion = version,
+                capabilities = new { },
+                clientInfo = new { name = "test", version = "0" },
+            });
+            await Assert.That(init.TryGetProperty("error", out _)).IsFalse();
+            await Assert.That(init.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo(version);
+        }
+
+        foreach (var requested in new[] { "1999-01-01", "2099-01-01" })
+        {
+            using var child = new McpChild(db.DbPath);
+            var init = await child.Call("initialize", new
+            {
+                protocolVersion = requested,
+                capabilities = new { },
+                clientInfo = new { name = "test", version = "0" },
+            });
+            await Assert.That(init.TryGetProperty("error", out _)).IsFalse();
+            await Assert.That(init.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo("2025-11-25");
+        }
+    }
+
+    [Test]
     public async Task Mcp_InitializeThenListToolsThenCallSearch()
     {
         using var db = new TempDb();
@@ -343,11 +374,16 @@ public sealed class McpTests
         await Assert.That(longActor.Length).IsEqualTo(64);
         await Assert.That(longActor).IsEqualTo(new string('a', 64));
 
-        // A non-string name does not fail initialize, and it is not a name: the default is used.
+        // A non-string name is rejected by the SDK's typed initialize params as a parse error.
         var numeric = new McpServer(db.Store);
         var numericInit = numeric.Handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":42}}}""");
-        await Assert.That(numericInit!.ContainsKey("result")).IsTrue();
-        await Assert.That(Provenance(db.Store, PostInProcess(numeric, "numeric name")).GetProperty("actor").GetString())
+        await Assert.That(numericInit!.ContainsKey("error")).IsTrue();
+
+        // A missing name leaves the default actor in place.
+        var unnamed = new McpServer(db.Store);
+        var unnamedInit = unnamed.Handle("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"","version":"0"}}}""");
+        await Assert.That(unnamedInit!.ContainsKey("result")).IsTrue();
+        await Assert.That(Provenance(db.Store, PostInProcess(unnamed, "unnamed")).GetProperty("actor").GetString())
             .IsEqualTo("mcp-client");
     }
 

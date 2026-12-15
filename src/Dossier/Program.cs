@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 using Dossier;
 
 const string usage = "usage: dossier <init|version|dump --source <path> --subject <name>|post --file <path> [--dry-run]|correlate [--subject <name>] [--matcher <name>]...|check --subject <text> [--drafts <file|->] [--limit <n>]|search [--brief|--q|--subject|--tag|--kind|--status|--ref-target|--direction|--limit ...]|show <factId>|verify <factId>... [--require-current]|retract <id>|changes [--since <n>|--last <n>] [--limit <n>] [--subject <name>]|dossier compile --subject ...|publish --out <dir> [--format md|jsonl] [--subject --budget --budget-mode --depth --facts --assets --index-max-tokens --max-files --max-file-bytes --max-total-bytes --profile --respect-limits]|import --from <dir> [--db <path>]|mcp|serve>";
@@ -7,6 +9,8 @@ if (args.Length == 0)
     Console.Error.WriteLine(usage);
     return 1;
 }
+
+using var traceListener = DossierTelemetry.EnableStderrTraceIfRequested(Environment.GetEnvironmentVariable(DossierTelemetry.TraceEnvironmentVariable));
 
 try
 {
@@ -365,23 +369,52 @@ try
         case "mcp":
         {
             // stdout carries protocol messages only. DOSSIER_AGENT names the writer when the client
-            // sends no clientInfo.name; McpServer sanitizes it with the same rules either way.
-            new McpServer(new DossierStore(), Environment.GetEnvironmentVariable("DOSSIER_AGENT")).Run(Console.In, Console.Out);
-            return 0;
+            // sends no clientInfo.name; the shared registration sanitizes it either way.
+            return McpStdio.RunAsync(new DossierStore(), Environment.GetEnvironmentVariable("DOSSIER_AGENT")).GetAwaiter().GetResult();
         }
 
         case "serve":
         {
             var port = ParseInt(ValueAfter(args, "--port"), "--port") ?? 8787;
-            using var server = new WebServer(new DossierStore(), port);
+            var bind = ValueAfter(args, "--bind") ?? "127.0.0.1";
+            var issuer = ValueAfter(args, "--issuer") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_ISSUER"));
+            var audience = ValueAfter(args, "--audience") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_AUDIENCE"));
+            var requiredScope = ValueAfter(args, "--required-scope") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_REQUIRED_SCOPE"));
+            var requiredRole = ValueAfter(args, "--required-role") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_REQUIRED_ROLE"));
+            McpAuthOptions? auth = null;
+            if (issuer is not null || audience is not null || requiredScope is not null || requiredRole is not null)
+            {
+                auth = new McpAuthOptions
+                {
+                    Issuer = issuer ?? string.Empty,
+                    Audience = audience ?? string.Empty,
+                    RequiredScope = requiredScope,
+                    RequiredRole = requiredRole,
+                };
+                if (auth.Validate() is { } authError)
+                {
+                    throw new InvalidOperationException(authError);
+                }
+            }
+
+            using var server = new WebServer(new DossierStore(), port, null, new WebServerOptions
+            {
+                BindAddress = bind,
+                Auth = auth,
+            });
             server.Start();
-            Console.Error.WriteLine($"listening on http://127.0.0.1:{port}/");
+            Console.Error.WriteLine($"listening on http://{bind}:{port}/ (MCP at /mcp{(auth is null ? string.Empty : ", bearer auth required")})");
             using var stop = new ManualResetEventSlim();
             Console.CancelKeyPress += (_, e) =>
             {
                 e.Cancel = true;
                 stop.Set();
             };
+            using var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, context =>
+            {
+                context.Cancel = true;
+                stop.Set();
+            });
             stop.Wait();
             return 0;
         }
@@ -484,6 +517,8 @@ static int? ParseLimit(string? value)
     return limit;
 }
 
+static string? NonBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
 // Per-verb option table: value-taking flags, boolean flags, and the index where flags may start
 // (2 for `dossier compile`, whose sub-verb is args[1]). A verb missing from the table is not
 // validated, so init/version/mcp keep their exact behaviour. Every other token is a positional
@@ -511,7 +546,7 @@ static (string[] ValueFlags, string[] BooleanFlags, int Start)? VerbSpec(string[
         "--assets", "--index-max-tokens", "--max-files", "--max-file-bytes", "--max-total-bytes",
         "--profile"], ["--respect-limits"], 1),
     "import" => (["--from", "--db"], [], 1),
-    "serve" => (["--port"], [], 1),
+    "serve" => (["--port", "--bind", "--issuer", "--audience", "--required-scope", "--required-role"], [], 1),
     _ => null,
 };
 

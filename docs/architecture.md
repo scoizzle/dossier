@@ -2,7 +2,7 @@
 
 Back to the [README](../README.md).
 
-One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) with FTS5, raw ADO.NET, no ORM, no DI container. Core operations are plain functions over a `DossierStore`, and the CLI, MCP and web layers are thin transports over them. The core has no models and no network. The only package dependency is `Microsoft.Data.Sqlite`. Tests are TUnit on Microsoft.Testing.Platform.
+One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) with FTS5, raw ADO.NET, no ORM. Core operations are plain functions over a `DossierStore`, and the CLI, MCP and web layers are thin transports over them. The core has no models and no network. Package dependencies are `Microsoft.Data.Sqlite`, `ModelContextProtocol.AspNetCore` 2.4.1 (the official C# MCP SDK for both stdio and stateless Streamable HTTP), `Microsoft.AspNetCore.Authentication.JwtBearer` 10.0.16 for bearer authentication, and `Microsoft.Bcl.Cryptography` 10.0.16 pinned above a vulnerable transitive version; nothing is hand-rolled for the MCP protocol, JWT parsing or signatures. ASP.NET Core Kestrel hosts the web server and `/mcp`. Tests are TUnit on Microsoft.Testing.Platform.
 
 | File | Owns |
 | --- | --- |
@@ -17,8 +17,10 @@ One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) w
 | `Verify.cs` | Derived status (stale, contested) and the cite check behind `verify` |
 | `Changes.cs` | The change journal: paging from a cursor, the subject filter, retention |
 | `ContentHash.cs`, `CanonicalJson.cs`, `JsonCodec.cs`, `Names.cs` | Content hashing, canonical JSON, serialization options, name helpers |
-| `Mcp.cs` | MCP server over stdio |
-| `Web.cs`, `www/index.html`, `www/app.js`, `www/graph.js` | Loopback HTTP server and the embedded page and scripts |
+| `Mcp.cs` | Shared SDK MCP tool/resource registration, stdio drain-safe transport and in-process test facade |
+| `McpAuth.cs` | Opt-in JwtBearer/OIDC bearer-token configuration and validation for `/mcp` |
+| `Telemetry.cs` | Opt-in stderr `ActivityListener` covering the MCP SDK, ASP.NET Core and `Dossier` ActivitySources |
+| `Web.cs`, `www/index.html`, `www/app.js`, `www/graph.js`, `www/feed.js` | Kestrel HTTP host, Host guard, web UI, `/api/*` SSE events, stateless `/mcp` mount and the embedded page and scripts |
 | `Graph.cs` | Bounded graph neighbourhood behind `/api/graph` |
 | `Program.cs` | CLI entry point |
 
@@ -26,7 +28,7 @@ One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) w
 
 ```text
 README.md          the entry point
-docs/              reference docs: concepts, cli, multi-agent, publish, evaluation, install, releasing, architecture
+docs/              reference docs: concepts, cli, mcp-http, multi-agent, publish, evaluation, install, releasing, architecture
 Dossier.sln        solution (src project, tests and the tools demo)
 global.json        pins the Microsoft.Testing.Platform test runner
 SECURITY.md        security policy: how to report a vulnerability

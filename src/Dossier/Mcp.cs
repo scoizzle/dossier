@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -140,6 +141,9 @@ internal static class DossierMcp
     private static readonly string[] InitializeProtocolVersions =
         ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
+    /// <summary>Validated bearer-token claims naming the caller, in actor precedence order.</summary>
+    private static readonly string[] ActorClaims = ["azp", "appid", "client_id", "sub"];
+
     private sealed record ToolDef(string Name, string Description, string Schema);
 
     private static readonly ToolDef[] ToolDefs =
@@ -238,8 +242,7 @@ internal static class DossierMcp
         }
 
         JsonElement? arguments = ToElement(parameters?.Arguments);
-        var client = McpServer.SanitizeAgentName(context.Server.ClientInfo?.Name);
-        var actor = client.Length > 0 ? client : fallbackName;
+        var actor = ResolveActor(context.User, context.Server.ClientInfo?.Name, fallbackName);
         var identity = new WriterIdentity(actor, "mcp", "agent");
 
         try
@@ -269,6 +272,38 @@ internal static class DossierMcp
         {
             return ToolResult(Ops.Serialize(ErrorEnvelope.Of("invalid_request", SafeToolErrorMessage("invalid_request"))), isError: true);
         }
+    }
+
+    /// <summary>
+    /// Picks the provenance actor for one call from that call's own principal. A validated
+    /// bearer-token claim (<c>azp</c>, <c>appid</c>, <c>client_id</c>, <c>sub</c> in that order)
+    /// takes precedence; stdio has no authenticated principal and keeps using
+    /// <c>clientInfo.name</c>, then the environment/client fallback.
+    /// </summary>
+    internal static string ResolveActor(ClaimsPrincipal? user, string? clientName, string fallbackName)
+    {
+        if (user?.Identity?.IsAuthenticated == true)
+        {
+            foreach (var type in ActorClaims)
+            {
+                foreach (var claim in user.Claims)
+                {
+                    if (claim.Type != type)
+                    {
+                        continue;
+                    }
+
+                    var sanitized = McpServer.SanitizeAgentName(claim.Value);
+                    if (sanitized.Length > 0)
+                    {
+                        return sanitized;
+                    }
+                }
+            }
+        }
+
+        var client = McpServer.SanitizeAgentName(clientName);
+        return client.Length > 0 ? client : fallbackName;
     }
 
     /// <summary>

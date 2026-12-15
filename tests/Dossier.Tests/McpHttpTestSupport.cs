@@ -464,6 +464,7 @@ internal sealed class SpanCollector : IDisposable
 
     public SpanCollector(string? traceId = null)
     {
+        DossierTelemetry.EnsureRedactionListener();
         TraceId = traceId;
         listener = new ActivityListener
         {
@@ -516,6 +517,7 @@ internal sealed class ActivitySnapshot
         SpanId = activity.SpanId.ToString();
         ParentSpanId = activity.ParentSpanId.ToString();
         Status = activity.Status;
+        StatusDescription = activity.StatusDescription;
         Duration = activity.Duration;
         Tags = activity.TagObjects.ToDictionary(tag => tag.Key, tag => tag.Value);
         Events = activity.Events.Select(item => new ActivityEventSnapshot(
@@ -529,11 +531,25 @@ internal sealed class ActivitySnapshot
     public string SpanId { get; }
     public string ParentSpanId { get; }
     public ActivityStatusCode Status { get; }
+    public string? StatusDescription { get; }
     public TimeSpan Duration { get; }
     public Dictionary<string, object?> Tags { get; }
     public List<ActivityEventSnapshot> Events { get; }
 
     public string? Tag(string key) => Tags.TryGetValue(key, out var value) ? value?.ToString() : null;
+
+    /// <summary>Every string a listener can see on this span: name, status description, tags and events.</summary>
+    public string SearchableText =>
+        string.Join("\n",
+            new[]
+            {
+                DisplayName,
+                StatusDescription ?? string.Empty,
+                Status.ToString(),
+            }
+            .Concat(Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty }))
+            .Concat(Events.SelectMany(item => new[] { item.Name }
+                .Concat(item.Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty })))));
 }
 
 internal sealed record ActivityEventSnapshot(string Name, Dictionary<string, object?> Tags);

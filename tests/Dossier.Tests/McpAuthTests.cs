@@ -94,9 +94,56 @@ public sealed class McpAuthTests
         var wrongKey = oidc.Sign(unknownKey, scope: "dossier.read", role: "dossier-user");
         await ExpectRejected(TestMcpHttp.Post(TestMcpHttp.InitializeBody(), authorization: "Bearer " + wrongKey));
 
-        // The web UI stays unauthenticated.
-        using var web = await http.GetAsync("api/subjects");
-        await Assert.That((int)web.StatusCode).IsEqualTo(200);
+        // When auth is enabled the whole app is protected, including the web UI and /api/*.
+        using (var web = await http.GetAsync("api/subjects"))
+        {
+            await Assert.That((int)web.StatusCode).IsEqualTo(401);
+        }
+    }
+
+    [Test]
+    public async Task Auth_ProtectsWholeAppIncludingWebUi()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        var options = new WebServerOptions
+        {
+            Auth = new McpAuthOptions
+            {
+                Issuer = oidc.Issuer,
+                Audience = "dossier",
+                RequiredScope = "dossier.read",
+                RequiredRole = "dossier-user",
+            },
+        };
+        using var server = await TestServers.StartAsync(db.Store, options: options);
+        using var http = TestMcpHttp.Client(server);
+        var token = oidc.Sign(key, scope: "dossier.read", role: "dossier-user");
+
+        foreach (var path in new[] { "/", "/api/search", "/api/subjects", "/api/events", "/app.js" })
+        {
+            using var anonymous = await http.GetAsync(path);
+            await Assert.That((int)anonymous.StatusCode).IsEqualTo(401);
+            var challenge = Challenge(anonymous);
+            await Assert.That(challenge).IsNotNull();
+            await Assert.That(challenge!.StartsWith("Bearer", StringComparison.Ordinal)).IsTrue();
+
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
+            request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + token);
+            using var authorized = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            if (path == "/api/events")
+            {
+                // The SSE stream stays open; 200 and the event-stream content type prove it passed auth.
+                await Assert.That((int)authorized.StatusCode).IsEqualTo(200);
+                await Assert.That(authorized.Content.Headers.ContentType?.MediaType).IsEqualTo("text/event-stream");
+            }
+            else
+            {
+                await Assert.That((int)authorized.StatusCode).IsEqualTo(200);
+            }
+        }
     }
 
     [Test]
@@ -255,6 +302,17 @@ public sealed class McpAuthTests
         foreach (var invalid in invalidOptions)
         {
             await Assert.That(invalid.Validate()).IsNotNull();
+            Exception? rejected = null;
+            try
+            {
+                using var server = new WebServer(db.Store, 20890, null, new WebServerOptions { Auth = invalid });
+            }
+            catch (Exception exception)
+            {
+                rejected = exception;
+            }
+
+            await Assert.That(rejected is InvalidOperationException).IsTrue();
         }
 
         Exception? refused = null;

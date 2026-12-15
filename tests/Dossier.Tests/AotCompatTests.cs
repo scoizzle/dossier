@@ -291,7 +291,7 @@ public sealed class AotCompatTests
         var server = new McpServer(db.Store);
         var reply = server.Handle("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_fact","arguments":{"id":"nope"}}}""")!;
         var text = JsonDocument.Parse(reply.ToJsonString()).RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString();
-        await Assert.That(text).IsEqualTo("""{"error":{"code":"fact_not_found","message":"fact not found: nope"}}""");
+        await Assert.That(text).IsEqualTo("""{"error":{"code":"fact_not_found","message":"fact not found"}}""");
 
         var post = server.Handle("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"post_facts","arguments":{"subject":{"name":"W2"},"facts":[{"kind":"note","text":"x"}],"dry_run":true}}}""")!;
         var postText = JsonDocument.Parse(post.ToJsonString()).RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
@@ -347,6 +347,43 @@ public sealed class AotCompatTests
         await Assert.That(DossierTelemetry.Source.Name).IsEqualTo("Dossier");
         await Assert.That(DossierTelemetry.Source.Version).IsEqualTo(ExpectedVersion());
         await Assert.That(DossierTelemetry.TraceEnvironmentVariable).IsEqualTo("DOSSIER_TRACE");
+    }
+
+    [Test]
+    public async Task Aot_StdioMalformedJsonGetsParseErrorAndLaterLinesAreServed()
+    {
+        using var db = new TempDb();
+        var info = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+        };
+        info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Dossier.dll"));
+        info.ArgumentList.Add("mcp");
+        info.Environment["DOSSIER_DB"] = db.DbPath;
+        using var process = Process.Start(info)!;
+        var stderrTask = process.StandardError.ReadToEndAsync();
+
+        await process.StandardInput.WriteLineAsync("not json");
+        await process.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"ping"}""");
+        await process.StandardInput.FlushAsync();
+        var first = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        var second = await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        process.StandardInput.Close();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await process.WaitForExitAsync(cts.Token);
+        _ = await stderrTask;
+
+        await Assert.That(process.ExitCode).IsEqualTo(0);
+        var parseError = JsonDocument.Parse(first!).RootElement;
+        await Assert.That(parseError.GetProperty("jsonrpc").GetString()).IsEqualTo("2.0");
+        await Assert.That(parseError.GetProperty("id").ValueKind).IsEqualTo(JsonValueKind.Null);
+        await Assert.That(parseError.GetProperty("error").GetProperty("code").GetInt32()).IsEqualTo(-32700);
+        var ping = JsonDocument.Parse(second!).RootElement;
+        await Assert.That(ping.GetProperty("id").GetInt32()).IsEqualTo(1);
+        await Assert.That(ping.GetProperty("result").ValueKind).IsEqualTo(JsonValueKind.Object);
     }
 
     [Test]

@@ -212,7 +212,7 @@ internal static class DossierMcp
 
         if (ToolDefs.All(tool => tool.Name != name))
         {
-            throw new McpProtocolException($"unknown tool: {name}", McpErrorCode.InvalidParams);
+            throw new McpProtocolException("unknown tool", McpErrorCode.InvalidParams);
         }
 
         JsonElement? arguments = ToElement(parameters?.Arguments);
@@ -241,13 +241,35 @@ internal static class DossierMcp
         }
         catch (DossierRequestException exception)
         {
-            return ToolResult(Ops.Serialize(ErrorEnvelope.Of(exception.Code, exception.Message)), isError: true);
+            return ToolResult(Ops.Serialize(ErrorEnvelope.Of(exception.Code, SafeToolErrorMessage(exception.Code))), isError: true);
         }
         catch (Exception exception) when (exception is ArgumentException or JsonException or InvalidOperationException or IOException)
         {
-            return ToolResult(Ops.Serialize(ErrorEnvelope.Of("invalid_request", exception.Message)), isError: true);
+            return ToolResult(Ops.Serialize(ErrorEnvelope.Of("invalid_request", SafeToolErrorMessage("invalid_request"))), isError: true);
         }
     }
+
+    /// <summary>
+    /// Tool errors returned to MCP clients never echo argument values, fact text, query text or
+    /// subject names: the SDK copies an isError tool result into Activity.StatusDescription.
+    /// </summary>
+    internal static string SafeToolErrorMessage(string code) => code switch
+    {
+        "fact_not_found" => "fact not found",
+        "subject_not_found" => "subject not found",
+        "missing_source" => "dump requires a non-empty source",
+        "missing_subject" => "dump requires a non-empty subject",
+        "invalid_matcher" => "matcher must be same_ref or shared_tag",
+        "invalid_depth" => "invalid depth",
+        "invalid_order" => "invalid order",
+        "invalid_budget" => "budget must be zero or greater",
+        "invalid_budget_mode" => "invalid budget mode",
+        "invalid_recency" => "rank.recency must be between 0 and 1",
+        "invalid_cursor" => "invalid cursor",
+        "invalid_query" => "invalid query",
+        "invalid_request" => "invalid request",
+        _ => "request failed",
+    };
 
     private static JsonElement? ToElement(IDictionary<string, JsonElement>? arguments)
     {
@@ -338,7 +360,7 @@ internal static class DossierMcp
             }
             else
             {
-                throw new McpProtocolException($"resource not found: {uri}", McpErrorCode.ResourceNotFound);
+                throw new McpProtocolException("resource not found", McpErrorCode.ResourceNotFound);
             }
 
             return new ReadResourceResult
@@ -356,7 +378,7 @@ internal static class DossierMcp
         }
         catch (DossierRequestException exception)
         {
-            throw new McpProtocolException(exception.Message, McpErrorCode.ResourceNotFound);
+            throw new McpProtocolException(SafeToolErrorMessage(exception.Code), McpErrorCode.ResourceNotFound);
         }
     }
 }
@@ -535,6 +557,7 @@ internal static class McpStdio
 {
     public static async Task<int> RunAsync(DossierStore store, string? fallbackAgent, CancellationToken cancellationToken = default)
     {
+        DossierTelemetry.EnsureRedactionListener();
         var services = new ServiceCollection();
         services.AddMcpServer(DossierMcp.ConfigureOptions)
             .WithDossier(store, fallbackAgent)
@@ -555,29 +578,95 @@ internal static class McpStdio
 }
 
 /// <summary>
-/// Stream transport for stdio that keeps writing replies queued before stdin EOF, so a piped
-/// session drains every response before the process exits.
+/// Stdio transport that keeps writing replies queued before stdin EOF, and answers a malformed
+/// JSON line with a JSON-RPC -32700 parse error instead of silently dropping it.
 /// </summary>
-internal sealed class PipeSafeStdioTransport : StreamServerTransport
+internal sealed class PipeSafeStdioTransport : TransportBase
 {
     private static readonly byte[] Newline = [(byte)'\n'];
+    private static readonly byte[] ParseErrorLine = Encoding.UTF8.GetBytes(
+        """{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}""");
+    private static readonly byte[] InvalidRequestLine = Encoding.UTF8.GetBytes(
+        """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}""");
+
+    private readonly StreamReader input;
     private readonly Stream output;
     private readonly SemaphoreSlim sendLock = new(1, 1);
+    private readonly CancellationTokenSource shutdown = new();
+    private readonly Task readLoop;
 
     public PipeSafeStdioTransport(Stream input, Stream output, string? serverName = DossierMcp.ServerName)
-        : base(input, output, serverName, loggerFactory: null)
+        : base(serverName ?? DossierMcp.ServerName, loggerFactory: null)
     {
         this.output = output;
+        this.input = new StreamReader(input, new UTF8Encoding(false), detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
+        SetConnected();
+        readLoop = Task.Run(ReadLoopAsync);
     }
 
     public override async Task SendMessageAsync(JsonRpcMessage message, CancellationToken cancellationToken = default)
     {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(
+            message,
+            McpJsonUtilities.ProtocolOptions.GetTypeInfo(typeof(JsonRpcMessage)));
+        await WriteLineAsync(bytes, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task ReadLoopAsync()
+    {
+        try
+        {
+            while (!shutdown.IsCancellationRequested)
+            {
+                var line = await input.ReadLineAsync(shutdown.Token).ConfigureAwait(false);
+                if (line is null)
+                {
+                    break;
+                }
+
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                JsonRpcMessage? message;
+                try
+                {
+                    var typeInfo = (JsonTypeInfo<JsonRpcMessage>)McpJsonUtilities.ProtocolOptions.GetTypeInfo(typeof(JsonRpcMessage));
+                    message = JsonSerializer.Deserialize(line, typeInfo);
+                }
+                catch (JsonException)
+                {
+                    await WriteLineAsync(ParseErrorLine, shutdown.Token).ConfigureAwait(false);
+                    continue;
+                }
+
+                if (message is null)
+                {
+                    await WriteLineAsync(InvalidRequestLine, shutdown.Token).ConfigureAwait(false);
+                    continue;
+                }
+
+                await WriteMessageAsync(message, shutdown.Token).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            SetDisconnected();
+        }
+    }
+
+    private async Task WriteLineAsync(byte[] bytes, CancellationToken cancellationToken)
+    {
         await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(
-                message,
-                McpJsonUtilities.ProtocolOptions.GetTypeInfo(typeof(JsonRpcMessage)));
             await output.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
             await output.WriteAsync(Newline, cancellationToken).ConfigureAwait(false);
             await output.FlushAsync(cancellationToken).ConfigureAwait(false);
@@ -586,5 +675,34 @@ internal sealed class PipeSafeStdioTransport : StreamServerTransport
         {
             sendLock.Release();
         }
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        shutdown.Cancel();
+        try
+        {
+            await readLoop.ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is OperationCanceledException or IOException or ObjectDisposedException)
+        {
+        }
+
+        await sendLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await output.FlushAsync().ConfigureAwait(false);
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            sendLock.Release();
+        }
+
+        SetDisconnected();
+        shutdown.Dispose();
+        sendLock.Dispose();
     }
 }

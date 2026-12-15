@@ -24,6 +24,60 @@ public static class DossierTelemetry
 
     public static readonly ActivitySource Source = new(SourceName, AppVersion.Current);
 
+    /// <summary>
+    /// Always-on redaction listener. The MCP SDK copies an <c>isError</c> tool result into
+    /// <see cref="Activity.StatusDescription"/>, names resource spans after the resource URI and tags
+    /// them with <c>mcp.resource.uri</c>. Scrubbing those before any span leaves the process keeps
+    /// tool errors, arguments, results and subject names out of every Activity listener, not just the
+    /// opt-in stderr writer. Registered from the static constructor so it comes before opt-in listeners.
+    /// </summary>
+    private static readonly ActivityListener RedactionListener = CreateRedactionListener();
+
+    static DossierTelemetry()
+    {
+        ActivitySource.AddActivityListener(RedactionListener);
+    }
+
+    /// <summary>Forces the always-on redaction listener to be registered before other listeners.</summary>
+    internal static void EnsureRedactionListener()
+    {
+    }
+
+    private static ActivityListener CreateRedactionListener()
+    {
+        var listener = new ActivityListener
+        {
+            ShouldListenTo = static source => source.Name is SourceName or "Experimental.ModelContextProtocol" or "Microsoft.AspNetCore",
+            Sample = static (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            SampleUsingParentId = static (ref ActivityCreationOptions<string> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStarted = ScrubActivity,
+            ActivityStopped = ScrubActivity,
+        };
+        return listener;
+    }
+
+    /// <summary>Removes sensitive values the SDK puts on a span: status descriptions, resource URIs and resource names.</summary>
+    internal static void ScrubActivity(Activity activity)
+    {
+        if (activity.StatusDescription is not null)
+        {
+            activity.SetStatus(activity.Status, null);
+        }
+
+        if (activity.DisplayName.StartsWith("resources/read ", StringComparison.Ordinal))
+        {
+            activity.DisplayName = "resources/read";
+        }
+
+        foreach (var key in activity.TagObjects.Select(tag => tag.Key).ToArray())
+        {
+            if (key == "mcp.resource.uri" || key.Contains("resource.uri", StringComparison.OrdinalIgnoreCase))
+            {
+                activity.SetTag(key, null);
+            }
+        }
+    }
+
     private static readonly HashSet<string> AllowedTags = new(StringComparer.Ordinal)
     {
         "http.request.method",
@@ -93,8 +147,11 @@ public static class DossierTelemetry
                 builder.Append(" parent=").Append(activity.ParentSpanId.ToString());
             }
 
+            var displayName = activity.DisplayName.StartsWith("resources/read ", StringComparison.Ordinal)
+                ? "resources/read"
+                : activity.DisplayName;
             builder.Append(" kind=").Append(activity.Kind)
-                .Append(" name=").Append(activity.DisplayName)
+                .Append(" name=").Append(displayName)
                 .Append(" status=").Append(activity.Status)
                 .Append(" duration_ms=").Append(activity.Duration.TotalMilliseconds.ToString("0.###", CultureInfo.InvariantCulture));
 

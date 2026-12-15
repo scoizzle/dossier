@@ -99,23 +99,107 @@ public sealed class McpHttpTests
     }
 
     [Test]
-    public async Task Http_AcceptsEveryPreviouslySupportedProtocolVersion()
+    public async Task Http_AcceptsEverySupportedProtocolVersionAndNegotiatesUnknownInitialize()
     {
         using var db = new TempDb();
         using var server = await TestServers.StartAsync(db.Store);
         using var http = TestMcpHttp.Client(server);
-        foreach (var version in new[] { "2025-06-18", "2025-03-26", "2024-11-05" })
+
+        // Every initialize-handshake protocol revision the SDK supports is accepted as-is, and
+        // advertises the same tools/resources/logging capabilities.
+        foreach (var version in new[] { "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" })
         {
             using var initRequest = TestMcpHttp.Post(TestMcpHttp.InitializeBody(version), protocolVersion: version);
             using var initResponse = await http.SendAsync(initRequest);
             await Assert.That((int)initResponse.StatusCode).IsEqualTo(200);
             var init = await JsonAsync(initResponse);
-            await Assert.That(init.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo(version);
+            var result = init.GetProperty("result");
+            await Assert.That(result.GetProperty("protocolVersion").GetString()).IsEqualTo(version);
+            await Assert.That(result.GetProperty("capabilities").TryGetProperty("logging", out _)).IsTrue();
 
             using var ping = TestMcpHttp.Post(TestMcpHttp.CallBody(2, "ping"), protocolVersion: version);
             using var pingResponse = await http.SendAsync(ping);
             await Assert.That((int)pingResponse.StatusCode).IsEqualTo(200);
         }
+
+        // An initialize that asks for an unsupported version succeeds by answering with the latest
+        // version the server supports for the initialize handshake (2025-11-25) instead of erroring.
+        using (var unknownRequest = TestMcpHttp.Post(TestMcpHttp.InitializeBody("1999-01-01"), protocolVersion: null))
+        {
+            using var unknownResponse = await http.SendAsync(unknownRequest);
+            await Assert.That((int)unknownResponse.StatusCode).IsEqualTo(200);
+            var unknown = await JsonAsync(unknownResponse);
+            await Assert.That(unknown.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo("2025-11-25");
+        }
+
+        // 2026-07-28 removed the initialize handshake; it is accepted on the per-request metadata path.
+        var meta = new
+        {
+            _meta = new Dictionary<string, object>
+            {
+                ["io.modelcontextprotocol/protocolVersion"] = "2026-07-28",
+                ["io.modelcontextprotocol/clientCapabilities"] = new { },
+            },
+        };
+        using (var modern = TestMcpHttp.Post(TestMcpHttp.CallBody(3, "tools/list", meta), protocolVersion: "2026-07-28"))
+        {
+            modern.Headers.TryAddWithoutValidation("Mcp-Method", "tools/list");
+            using var response = await http.SendAsync(modern);
+            await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            var body = await JsonAsync(response);
+            await Assert.That(body.GetProperty("result").GetProperty("tools").GetArrayLength()).IsEqualTo(9);
+        }
+    }
+
+    [Test]
+    public async Task Http_PostFactsRecordsDossierAgentWhenSetElseMcpClient()
+    {
+        using var db = new TempDb();
+        var previous = Environment.GetEnvironmentVariable("DOSSIER_AGENT");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", null);
+            using var defaultServer = await TestServers.StartAsync(db.Store);
+            var defaultId = await PostFactAsync(defaultServer, "fact from default http agent");
+            await Assert.That(ProvenanceActor(db.Store, defaultId)).IsEqualTo("mcp-client");
+
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", "http-env-agent");
+            using var agentServer = await TestServers.StartAsync(db.Store);
+            var agentId = await PostFactAsync(agentServer, "fact from env http agent");
+            await Assert.That(ProvenanceActor(db.Store, agentId)).IsEqualTo("http-env-agent");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", previous);
+        }
+    }
+
+    private static async Task<string> PostFactAsync(WebServer server, string text)
+    {
+        using var http = TestMcpHttp.Client(server);
+        using var call = TestMcpHttp.Post(TestMcpHttp.CallBody(1, "tools/call", new
+        {
+            name = "post_facts",
+            arguments = new
+            {
+                subject = new { name = "Widget" },
+                facts = new[] { new { kind = "note", text } },
+            },
+        }));
+        using var response = await http.SendAsync(call);
+        await Assert.That((int)response.StatusCode).IsEqualTo(200);
+        var body = await JsonAsync(response);
+        var result = body.GetProperty("result");
+        await Assert.That(result.GetProperty("isError").GetBoolean()).IsFalse();
+        var payload = JsonDocument.Parse(result.GetProperty("content")[0].GetProperty("text").GetString()!).RootElement;
+        return payload.GetProperty("response").GetProperty("facts")[0].GetProperty("id").GetString()!;
+    }
+
+    private static string? ProvenanceActor(DossierStore store, string factId)
+    {
+        using var connection = store.OpenConnection();
+        var raw = (string?)Fixtures.Scalar(connection, "SELECT provenance FROM facts WHERE id = $id", ("$id", factId));
+        return JsonDocument.Parse(raw!).RootElement.GetProperty("actor").GetString();
     }
 
     [Test]

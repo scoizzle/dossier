@@ -231,6 +231,7 @@ public sealed class WebServer : IDisposable
 
     public void Start()
     {
+        DossierTelemetry.EnsureRedactionListener();
         revision = ReadRevision();
         var builder = WebApplication.CreateSlimBuilder(new WebApplicationOptions { Args = [] });
         builder.Logging.ClearProviders();
@@ -251,7 +252,7 @@ public sealed class WebServer : IDisposable
         builder.Services
             .AddMcpServer(DossierMcp.ConfigureOptions)
             .WithHttpTransport(transport => transport.SessionMode = ModelContextProtocol.AspNetCore.HttpServerSessionMode.Stateless)
-            .WithDossier(store);
+            .WithDossier(store, Environment.GetEnvironmentVariable("DOSSIER_AGENT"));
 
         var application = builder.Build();
         app = application;
@@ -272,7 +273,7 @@ public sealed class WebServer : IDisposable
             application.UseAuthentication();
             application.Use(async (context, next) =>
             {
-                if (context.Request.Path.StartsWithSegments("/mcp") && context.User.Identity?.IsAuthenticated != true)
+                if (context.User.Identity?.IsAuthenticated != true)
                 {
                     await context.ChallengeAsync().ConfigureAwait(false);
                     return;

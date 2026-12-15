@@ -75,18 +75,77 @@ public sealed class McpTelemetryTests
         _ = await spans.WaitForAsync(span => span.Kind == ActivityKind.Server && span.ParentSpanId == ErrorParent);
         _ = await spans.WaitForAsync(span => span.Tag("gen_ai.tool.name") == "get_fact");
 
-        // No span tag or event carries fact text, query text, tool arguments/results or auth headers.
+        // No span name, status description, tag or event carries fact text, query text, tool arguments/results or auth headers.
         foreach (var span in spans.All)
         {
-            var blob = string.Join("\n", span.Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty }))
-                + "\n" + string.Join("\n", span.Events.SelectMany(item => item.Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty })));
+            var blob = span.SearchableText;
             await Assert.That(blob.Contains(SecretFact, StringComparison.Ordinal)).IsFalse();
             await Assert.That(blob.Contains(SecretQuery, StringComparison.Ordinal)).IsFalse();
             await Assert.That(blob.Contains("Authorization", StringComparison.OrdinalIgnoreCase)).IsFalse();
+            await Assert.That(span.StatusDescription).IsNull();
             await Assert.That(span.Tags.ContainsKey("q")).IsFalse();
             await Assert.That(span.Tags.ContainsKey("arguments")).IsFalse();
             await Assert.That(span.Tags.ContainsKey("gen_ai.tool.call.arguments")).IsFalse();
             await Assert.That(span.Tags.ContainsKey("mcp.tool.arguments")).IsFalse();
+        }
+    }
+
+    [Test]
+    public async Task Telemetry_ErrorToolCallAndResourceReadLeakNothingForAnyListener()
+    {
+        using var db = new TempDb();
+        const string SecretSubject = "SECRET_SUBJECT_NAME_11223344";
+        const string SecretFact = "SECRET_FACT_BODY_55667788";
+        const string SecretArgument = "SECRET_TOOL_ARGUMENT_99001122";
+        db.Store.PostFacts(Fixtures.Post(SecretSubject, Fixtures.Fact(SecretFact)));
+        using var server = await TestServers.StartAsync(db.Store);
+        using var http = TestMcpHttp.Client(server);
+
+        const string TraceId = "abcdef0123456789abcdef0123456789";
+        const string ErrorParent = "abcdef0123456789";
+        const string ReadParent = "abcdef0123456788";
+        using var spans = new SpanCollector(TraceId);
+
+        // An isError tool result whose argument is a secret: the SDK would copy the result into
+        // Activity.StatusDescription, and the tool message must not echo the argument either.
+        using (var errorCall = TestMcpHttp.Post(
+                   TestMcpHttp.CallBody(1, "tools/call", new { name = "get_fact", arguments = new { id = SecretArgument } }),
+                   traceparent: $"00-{TraceId}-{ErrorParent}-01"))
+        {
+            var response = await http.SendAsync(errorCall);
+            await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            var body = await JsonAsync(response);
+            var result = body.GetProperty("result");
+            await Assert.That(result.GetProperty("isError").GetBoolean()).IsTrue();
+            var text = result.GetProperty("content")[0].GetProperty("text").GetString()!;
+            await Assert.That(text.Contains(SecretArgument, StringComparison.Ordinal)).IsFalse();
+        }
+
+        // resources/read of a subject whose name is secret: the SDK names the span and tags it with
+        // mcp.resource.uri, both of which must be scrubbed before any listener sees the span.
+        using (var read = TestMcpHttp.Post(
+                   TestMcpHttp.CallBody(2, "resources/read", new { uri = "dossier://subject/" + SecretSubject }),
+                   traceparent: $"00-{TraceId}-{ReadParent}-01"))
+        {
+            var response = await http.SendAsync(read);
+            await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            var body = await JsonAsync(response);
+            var text = body.GetProperty("result").GetProperty("contents")[0].GetProperty("text").GetString()!;
+            await Assert.That(text.Contains(SecretFact, StringComparison.Ordinal)).IsTrue();
+        }
+
+        _ = await spans.WaitForAsync(span => span.Tag("gen_ai.tool.name") == "get_fact");
+        _ = await spans.WaitForAsync(span => span.Tag("mcp.method.name") == "resources/read");
+
+        foreach (var span in spans.All)
+        {
+            var blob = span.SearchableText;
+            await Assert.That(blob.Contains(SecretFact, StringComparison.Ordinal)).IsFalse();
+            await Assert.That(blob.Contains(SecretSubject, StringComparison.Ordinal)).IsFalse();
+            await Assert.That(blob.Contains(SecretArgument, StringComparison.Ordinal)).IsFalse();
+            await Assert.That(span.StatusDescription).IsNull();
+            await Assert.That(span.Tags.ContainsKey("mcp.resource.uri")).IsFalse();
+            await Assert.That(span.DisplayName.Contains("dossier://", StringComparison.Ordinal)).IsFalse();
         }
     }
 
@@ -122,8 +181,7 @@ public sealed class McpTelemetryTests
         await Assert.That(httpSpan.Tag("enduser.id")).IsEqualTo("user-1");
         foreach (var span in spans.All)
         {
-            var blob = string.Join("\n", span.Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty }))
-                + "\n" + string.Join("\n", span.Events.SelectMany(item => item.Tags.SelectMany(pair => new[] { pair.Key, pair.Value?.ToString() ?? string.Empty })));
+            var blob = span.SearchableText;
             await Assert.That(blob.Contains(token, StringComparison.Ordinal)).IsFalse();
             await Assert.That(blob.Contains("Bearer ", StringComparison.OrdinalIgnoreCase)).IsFalse();
         }

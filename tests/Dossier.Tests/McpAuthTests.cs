@@ -404,10 +404,120 @@ public sealed class McpAuthTests
         oidc.AddKey(key);
         using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
         using var http = TestMcpHttp.Client(server);
-        var authorization = "Bearer " + oidc.Sign(key, azp: "app-a");
+        var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: "app-a");
 
         var factId = await PostFactAsync(http, authorization, "fact from azp app-a");
         await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("app-a");
+    }
+
+    [Test]
+    public async Task Auth_McpPostFactsSanitizesControlCharactersInTokenClaim()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+        var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: "bad\r\nname");
+
+        var factId = await PostFactAsync(http, authorization, "fact with control characters in claim");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("bad-name");
+    }
+
+    [Test]
+    public async Task Auth_McpPostFactsTruncatesLongTokenClaim()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+        var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: new string('a', 100));
+
+        var factId = await PostFactAsync(http, authorization, "fact with long claim");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo(new string('a', 64));
+    }
+
+    [Test]
+    public async Task Auth_McpPostFactsPrefersAppidOverClientId()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+        var authorization = "Bearer " + oidc.Sign(key, subject: null, appid: "appid-wins", clientId: "client-id-loses");
+
+        var factId = await PostFactAsync(http, authorization, "fact from appid and client_id");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("appid-wins");
+    }
+
+    [Test]
+    public async Task Auth_McpPostFactsPrefersClientIdOverSub()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+        var authorization = "Bearer " + oidc.Sign(key, subject: "user-loses", clientId: "client-id-wins");
+
+        var factId = await PostFactAsync(http, authorization, "fact from client_id and sub");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("client-id-wins");
+    }
+
+    [Test]
+    public async Task Auth_McpPostFactsPrefersAzpOverAppid()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+        var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: "azp-wins", appid: "appid-loses");
+
+        var factId = await PostFactAsync(http, authorization, "fact from azp and appid");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("azp-wins");
+    }
+
+    [Test]
+    [NotInParallel]
+    public async Task Auth_McpPostFactsFallsBackWhenNoTokenClaimIsUsable()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        var previous = Environment.GetEnvironmentVariable("DOSSIER_AGENT");
+        try
+        {
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", "env-fallback-agent");
+            using (var agentServer = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc)))
+            {
+                using var http = TestMcpHttp.Client(agentServer);
+                var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: "!!!");
+                var factId = await PostFactAsync(http, authorization, "fact falling back to env agent");
+                await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("env-fallback-agent");
+            }
+
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", null);
+            using (var defaultServer = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc)))
+            {
+                using var http = TestMcpHttp.Client(defaultServer);
+                var authorization = "Bearer " + oidc.Sign(key, subject: null, azp: "!!!");
+                var factId = await PostFactAsync(http, authorization, "fact falling back to default agent");
+                await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("mcp-client");
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DOSSIER_AGENT", previous);
+        }
     }
 
     [Test]
@@ -493,6 +603,71 @@ public sealed class McpAuthTests
             var blob = span.SearchableText;
             await Assert.That(blob.Contains(token, StringComparison.Ordinal)).IsFalse();
             await Assert.That(blob.Contains("Bearer ", StringComparison.OrdinalIgnoreCase)).IsFalse();
+        }
+    }
+
+    [Test]
+    public async Task Auth_McpSpansRecordSanitizedActorAndNoNonActorClaims()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+
+        const string TraceId = "11112222333344445555666677778888";
+        const string Parent = "1111222233334444";
+        using var spans = new SpanCollector(TraceId);
+        const string NonActorSubject = "secret-sub-value";
+        var token = oidc.Sign(key, subject: NonActorSubject, azp: "app-span-actor");
+        var authorization = "Bearer " + token;
+
+        var factId = await PostFactAsync(http, authorization, "fact with distinct sub claim", traceparent: $"00-{TraceId}-{Parent}-01");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("app-span-actor");
+        var httpSpan = await spans.WaitForAsync(span => span.Kind == ActivityKind.Server && span.ParentSpanId == Parent);
+        await Assert.That(httpSpan.Tag("enduser.id")).IsEqualTo("app-span-actor");
+        foreach (var span in spans.All)
+        {
+            await Assert.That(span.SearchableText.Contains(NonActorSubject, StringComparison.Ordinal)).IsFalse();
+            foreach (var tag in span.Tags)
+            {
+                var value = tag.Value?.ToString() ?? string.Empty;
+                await Assert.That(value.Contains('\r')).IsFalse();
+                await Assert.That(value.Contains('\n')).IsFalse();
+            }
+        }
+    }
+
+    [Test]
+    public async Task Auth_McpSpansSanitizeControlCharactersInActor()
+    {
+        using var db = new TempDb();
+        using var key = new TestRsaKey("k1");
+        using var oidc = new OidcTestServer(withKey: false);
+        oidc.AddKey(key);
+        using var server = await TestServers.StartAsync(db.Store, options: AuthOptions(oidc));
+        using var http = TestMcpHttp.Client(server);
+
+        const string TraceId = "9999aaaabbbbccccddddeeeeffff0000";
+        const string Parent = "9999aaaabbbbcccc";
+        using var spans = new SpanCollector(TraceId);
+        var token = oidc.Sign(key, subject: null, azp: "bad\r\nname");
+        var authorization = "Bearer " + token;
+
+        var factId = await PostFactAsync(http, authorization, "fact with control characters in span actor", traceparent: $"00-{TraceId}-{Parent}-01");
+        await Assert.That(await ChangeActorAsync(http, authorization, factId)).IsEqualTo("bad-name");
+        var httpSpan = await spans.WaitForAsync(span => span.Kind == ActivityKind.Server && span.ParentSpanId == Parent);
+        await Assert.That(httpSpan.Tag("enduser.id")).IsEqualTo("bad-name");
+        foreach (var span in spans.All)
+        {
+            foreach (var tag in span.Tags)
+            {
+                var value = tag.Value?.ToString() ?? string.Empty;
+                await Assert.That(value.Contains('\r')).IsFalse();
+                await Assert.That(value.Contains('\n')).IsFalse();
+                await Assert.That(value.Contains("bad\r\nname", StringComparison.Ordinal)).IsFalse();
+            }
         }
     }
 }

@@ -282,28 +282,44 @@ internal static class DossierMcp
     /// </summary>
     internal static string ResolveActor(ClaimsPrincipal? user, string? clientName, string fallbackName)
     {
-        if (user?.Identity?.IsAuthenticated == true)
+        if (ResolveTokenActor(user) is { } tokenActor)
         {
-            foreach (var type in ActorClaims)
-            {
-                foreach (var claim in user.Claims)
-                {
-                    if (claim.Type != type)
-                    {
-                        continue;
-                    }
-
-                    var sanitized = McpServer.SanitizeAgentName(claim.Value);
-                    if (sanitized.Length > 0)
-                    {
-                        return sanitized;
-                    }
-                }
-            }
+            return tokenActor;
         }
 
         var client = McpServer.SanitizeAgentName(clientName);
         return client.Length > 0 ? client : fallbackName;
+    }
+
+    /// <summary>
+    /// Returns the sanitized bearer-token actor from validated actor claims in precedence order, or
+    /// null when the principal is unauthenticated or no claim sanitizes to a usable label.
+    /// </summary>
+    internal static string? ResolveTokenActor(ClaimsPrincipal? user)
+    {
+        if (user?.Identity?.IsAuthenticated != true)
+        {
+            return null;
+        }
+
+        foreach (var type in ActorClaims)
+        {
+            foreach (var claim in user.Claims)
+            {
+                if (claim.Type != type)
+                {
+                    continue;
+                }
+
+                var sanitized = McpServer.SanitizeAgentName(claim.Value);
+                if (sanitized.Length > 0)
+                {
+                    return sanitized;
+                }
+            }
+        }
+
+        return null;
     }
 
     /// <summary>

@@ -124,11 +124,15 @@ public sealed class McpHttpTests
 
         // An initialize that asks for an unsupported version succeeds by answering with the latest
         // version the server supports for the initialize handshake (2025-11-25) instead of erroring.
-        using (var unknownRequest = TestMcpHttp.Post(TestMcpHttp.InitializeBody("1999-01-01"), protocolVersion: null))
+        // Include a future version at or after 2026-07-28, where the SDK rejects initialize rather
+        // than negotiating, and a past version.
+        foreach (var requested in new[] { "1999-01-01", "2099-01-01" })
         {
+            using var unknownRequest = TestMcpHttp.Post(TestMcpHttp.InitializeBody(requested), protocolVersion: null);
             using var unknownResponse = await http.SendAsync(unknownRequest);
             await Assert.That((int)unknownResponse.StatusCode).IsEqualTo(200);
             var unknown = await JsonAsync(unknownResponse);
+            await Assert.That(unknown.TryGetProperty("error", out _)).IsFalse();
             await Assert.That(unknown.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo("2025-11-25");
         }
 

@@ -95,6 +95,37 @@ public sealed class McpTests
     }
 
     [Test]
+    public async Task Mcp_InitializeNegotiatesUnsupportedVersionAndEchoesSupportedVersions()
+    {
+        using var db = new TempDb();
+        foreach (var version in new[] { "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25" })
+        {
+            using var child = new McpChild(db.DbPath);
+            var init = await child.Call("initialize", new
+            {
+                protocolVersion = version,
+                capabilities = new { },
+                clientInfo = new { name = "test", version = "0" },
+            });
+            await Assert.That(init.TryGetProperty("error", out _)).IsFalse();
+            await Assert.That(init.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo(version);
+        }
+
+        foreach (var requested in new[] { "1999-01-01", "2099-01-01" })
+        {
+            using var child = new McpChild(db.DbPath);
+            var init = await child.Call("initialize", new
+            {
+                protocolVersion = requested,
+                capabilities = new { },
+                clientInfo = new { name = "test", version = "0" },
+            });
+            await Assert.That(init.TryGetProperty("error", out _)).IsFalse();
+            await Assert.That(init.GetProperty("result").GetProperty("protocolVersion").GetString()).IsEqualTo("2025-11-25");
+        }
+    }
+
+    [Test]
     public async Task Mcp_InitializeThenListToolsThenCallSearch()
     {
         using var db = new TempDb();

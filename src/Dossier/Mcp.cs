@@ -134,6 +134,12 @@ internal static class DossierMcp
 
     internal const string ServerName = "dossier";
 
+    /// <summary>The latest protocol revision negotiated through the initialize handshake.</summary>
+    internal const string LatestInitializeProtocolVersion = "2025-11-25";
+
+    private static readonly string[] InitializeProtocolVersions =
+        ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
     private sealed record ToolDef(string Name, string Description, string Schema);
 
     private static readonly ToolDef[] ToolDefs =
@@ -178,6 +184,22 @@ internal static class DossierMcp
     {
         options.ServerInfo = new Implementation { Name = ServerName, Version = AppVersion.Current };
         options.ServerInstructions = Untrusted;
+        // Per the MCP spec, an initialize request naming a version the server does not support is
+        // answered with a version the server supports, not an error. The SDK rejects versions at or
+        // after 2026-07-28 (which removed initialize) instead of negotiating, so normalize the
+        // initialize params before the built-in handler runs. Shared by stdio, HTTP and tests.
+        options.Filters.Message.IncomingFilters.Add(next => async (context, cancellationToken) =>
+        {
+            if (context.JsonRpcMessage is JsonRpcRequest { Method: RequestMethods.Initialize, Params: JsonObject parameters }
+                && parameters["protocolVersion"] is JsonValue value
+                && value.TryGetValue<string>(out var requested)
+                && !InitializeProtocolVersions.Contains(requested))
+            {
+                parameters["protocolVersion"] = LatestInitializeProtocolVersion;
+            }
+
+            await next(context, cancellationToken).ConfigureAwait(false);
+        });
     }
 
     private static List<Tool> Tools()

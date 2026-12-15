@@ -37,6 +37,11 @@ public sealed class WebServer : IDisposable
 
     private readonly DossierStore store;
     private readonly HttpListener listener = new();
+    private readonly WebServerOptions options;
+    private readonly IPAddress bindAddress;
+    private readonly bool loopbackOnly;
+    private readonly McpHttpTransport mcp;
+    private readonly List<IDisposable> disposables = new();
     private readonly TimeSpan revisionPollInterval;
     private readonly CancellationTokenSource shutdown = new();
     private readonly ConcurrentDictionary<Task, byte> handlers = new();
@@ -54,19 +59,63 @@ public sealed class WebServer : IDisposable
     /// How often the background poller reads <see cref="DossierStore.Revision"/>. Short values keep tests
     /// fast; the default is what a person running <c>dossier serve</c> gets.
     /// </param>
-    public WebServer(DossierStore store, int port, TimeSpan? revisionPollInterval = null)
+    public WebServer(DossierStore store, int port, TimeSpan? revisionPollInterval = null, WebServerOptions? options = null)
     {
         this.store = store;
         this.revisionPollInterval = revisionPollInterval ?? DefaultRevisionPollInterval;
-        Port = port;
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
-        if (ShouldAddLocalhostPrefix(ResolveLocalhost(), CanBind))
+        this.options = options ?? new WebServerOptions();
+        if (!IPAddress.TryParse(this.options.BindAddress, out var parsedBind))
         {
-            listener.Prefixes.Add($"http://localhost:{port}/");
+            throw new ArgumentException($"--bind must be an IP address, got \"{this.options.BindAddress}\"");
+        }
+
+        bindAddress = parsedBind;
+        loopbackOnly = IPAddress.IsLoopback(bindAddress);
+
+        IMcpTokenAuthenticator? authenticator = this.options.Authenticator;
+        if (authenticator is null && this.options.Auth is not null)
+        {
+            var created = new McpTokenAuthenticator(this.options.Auth);
+            authenticator = created;
+            disposables.Add(created);
+        }
+
+        if (!loopbackOnly && authenticator is null)
+        {
+            throw new InvalidOperationException(
+                $"refusing to bind to non-loopback address {bindAddress} without MCP bearer authentication; configure --issuer and --audience (or DOSSIER_MCP_ISSUER and DOSSIER_MCP_AUDIENCE)");
+        }
+
+        mcp = new McpHttpTransport(store, authenticator, this.options.Mcp);
+        Port = port;
+
+        if (bindAddress.Equals(IPAddress.Loopback))
+        {
+            listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+            if (ShouldAddLocalhostPrefix(ResolveLocalhost(), CanBind))
+            {
+                listener.Prefixes.Add($"http://localhost:{port}/");
+            }
+            else
+            {
+                Console.Error.WriteLine("warning: 'localhost' is not served (it does not resolve solely to bindable loopback addresses); serving 127.0.0.1 only");
+            }
+        }
+        else if (bindAddress.Equals(IPAddress.IPv6Loopback))
+        {
+            if (ShouldAddLocalhostPrefix(ResolveLocalhost(), CanBind))
+            {
+                listener.Prefixes.Add($"http://localhost:{port}/");
+            }
+            else
+            {
+                throw new InvalidOperationException("refusing to bind to [::1]: localhost does not resolve to a bindable loopback address");
+            }
         }
         else
         {
-            Console.Error.WriteLine("warning: 'localhost' is not served (it does not resolve solely to bindable loopback addresses); serving 127.0.0.1 only");
+            var host = bindAddress.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{bindAddress}]" : bindAddress.ToString();
+            listener.Prefixes.Add($"http://{host}:{port}/");
         }
     }
 
@@ -177,6 +226,10 @@ public sealed class WebServer : IDisposable
         return name.Equals("localhost", StringComparison.OrdinalIgnoreCase) || name == "127.0.0.1" || name == "[::1]";
     }
 
+    private bool IsAllowedHost(string? hostHeader, int port) => !loopbackOnly || IsLoopbackHost(hostHeader, port);
+
+    internal int McpSessionCount => mcp.SessionCount;
+
     public int Port { get; }
 
     /// <summary>
@@ -203,6 +256,7 @@ public sealed class WebServer : IDisposable
         // Read once here so a stream opened before the first poll already has a truthful baseline.
         revision = ReadRevision();
         listener.Start();
+        mcp.Start();
         loop = Task.Run(Loop);
         poller = Task.Run(PollRevisionAsync);
     }
@@ -221,6 +275,8 @@ public sealed class WebServer : IDisposable
         catch (ObjectDisposedException)
         {
         }
+
+        mcp.Stop();
 
         try
         {
@@ -277,6 +333,13 @@ public sealed class WebServer : IDisposable
             // "Address already in use". Nothing is left to release at this point, so the throw on a
             // listener that is already stopped is swallowed rather than surfacing from Dispose().
         }
+
+        foreach (var disposable in disposables)
+        {
+            disposable.Dispose();
+        }
+
+        mcp.Dispose();
     }
 
     public void Dispose() => Stop();
@@ -313,12 +376,15 @@ public sealed class WebServer : IDisposable
     /// <summary>No exception escapes a handler: a failed request still gets an answer, or is aborted.</summary>
     private async Task HandleTrackedAsync(HttpListenerContext context)
     {
+        using var activity = DossierTelemetry.StartHttpServer(context.Request);
         try
         {
             await HandleAsync(context).ConfigureAwait(false);
+            DossierTelemetry.CompleteHttpServer(activity, SafeStatusCode(context));
         }
         catch (Exception exception)
         {
+            DossierTelemetry.SetError(activity, exception.GetType().Name, "unhandled HTTP request exception");
             try
             {
                 Write(context, 500, "application/json", Ops.Serialize(ErrorEnvelope.Of("internal", exception.Message)));
@@ -331,12 +397,30 @@ public sealed class WebServer : IDisposable
         }
     }
 
+    private static int SafeStatusCode(HttpListenerContext context)
+    {
+        try
+        {
+            return context.Response.StatusCode;
+        }
+        catch (Exception exception) when (exception is ObjectDisposedException or InvalidOperationException)
+        {
+            return 200;
+        }
+    }
+
     private async Task HandleAsync(HttpListenerContext context)
     {
         var request = context.Request;
-        if (!IsLoopbackHost(request.Headers["Host"], Port))
+        if (!IsAllowedHost(request.Headers["Host"], Port))
         {
             Write(context, 421, "application/json", Ops.Serialize(ErrorEnvelope.Of("invalid_host", "host not allowed")));
+            return;
+        }
+
+        if (request.Url?.AbsolutePath == "/mcp")
+        {
+            await mcp.HandleAsync(context, shutdown.Token).ConfigureAwait(false);
             return;
         }
 

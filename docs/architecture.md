@@ -2,7 +2,7 @@
 
 Back to the [README](../README.md).
 
-One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) with FTS5, raw ADO.NET, no ORM, no DI container. Core operations are plain functions over a `DossierStore`, and the CLI, MCP and web layers are thin transports over them. The core has no models and no network. The only package dependency is `Microsoft.Data.Sqlite`. Tests are TUnit on Microsoft.Testing.Platform.
+One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) with FTS5, raw ADO.NET, no ORM, no DI container. Core operations are plain functions over a `DossierStore`, and the CLI, MCP and web layers are thin transports over them. The core has no models and no network. Package dependencies are `Microsoft.Data.Sqlite` and `Microsoft.IdentityModel.JsonWebTokens` (with `Microsoft.Bcl.Cryptography` pinned above a vulnerable transitive version) for bearer-token validation on the HTTP MCP endpoint; nothing is hand-rolled for JWT parsing or signatures. Tests are TUnit on Microsoft.Testing.Platform.
 
 | File | Owns |
 | --- | --- |
@@ -17,8 +17,11 @@ One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) w
 | `Verify.cs` | Derived status (stale, contested) and the cite check behind `verify` |
 | `Changes.cs` | The change journal: paging from a cursor, the subject filter, retention |
 | `ContentHash.cs`, `CanonicalJson.cs`, `JsonCodec.cs`, `Names.cs` | Content hashing, canonical JSON, serialization options, name helpers |
-| `Mcp.cs` | MCP server over stdio |
-| `Web.cs`, `www/index.html`, `www/app.js`, `www/graph.js` | Loopback HTTP server and the embedded page and scripts |
+| `Mcp.cs` | Transport-neutral MCP protocol core and stdio server |
+| `McpHttp.cs` | Streamable HTTP MCP transport at `/mcp`: sessions, SSE/replay, content negotiation, limits |
+| `McpAuth.cs` | Opt-in OIDC/JWKS bearer-token authentication for `/mcp` |
+| `Telemetry.cs` | `Dossier` ActivitySource spans, traceparent parsing and opt-in stderr span output |
+| `Web.cs`, `www/index.html`, `www/app.js`, `www/graph.js` | Loopback/default HTTP host, web UI, `/api/*`, `/mcp` mount and the embedded page and scripts |
 | `Graph.cs` | Bounded graph neighbourhood behind `/api/graph` |
 | `Program.cs` | CLI entry point |
 
@@ -26,7 +29,7 @@ One product project, `src/Dossier/Dossier.csproj`: C# on net10.0, SQLite (WAL) w
 
 ```text
 README.md          the entry point
-docs/              reference docs: concepts, cli, multi-agent, publish, evaluation, install, releasing, architecture
+docs/              reference docs: concepts, cli, mcp-http, multi-agent, publish, evaluation, install, releasing, architecture
 Dossier.sln        solution (src project, tests and the tools demo)
 global.json        pins the Microsoft.Testing.Platform test runner
 SECURITY.md        security policy: how to report a vulnerability

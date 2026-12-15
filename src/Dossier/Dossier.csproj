@@ -56,6 +56,11 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <!-- Bearer-token validation for the streamable HTTP MCP endpoint: JWT parsing, JWKS handling
+         and signature checks come from this library instead of hand-rolled crypto. -->
+    <PackageReference Include="Microsoft.IdentityModel.JsonWebTokens" Version="8.25.0" />
+    <!-- Transitive dependency of IdentityModel 8.25 pinned above the vulnerable 10.0.2. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="10.0.16" />
   </ItemGroup>
 
   <ItemGroup>

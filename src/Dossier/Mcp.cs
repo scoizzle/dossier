@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -132,13 +133,15 @@ public sealed class McpServer
     /// <summary>Provenance actor when neither the client nor the environment names one.</summary>
     internal const string DefaultAgentName = "mcp-client";
 
-    private static readonly string[] SupportedVersions = ["2025-06-18", "2025-03-26", "2024-11-05"];
+    internal static readonly string[] SupportedVersions = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+    internal static bool IsSupportedVersion(string? version) => version is not null && SupportedVersions.Contains(version);
 
     private readonly DossierStore store;
     private readonly string fallbackAgent;
 
     /// <summary>The sanitized <c>clientInfo.name</c> from initialize; null until the client names itself.</summary>
-    private string? clientAgent;
+    private volatile string? clientAgent;
 
     public McpServer(DossierStore store, string? fallbackAgent = null)
     {
@@ -228,12 +231,22 @@ public sealed class McpServer
         }
 
         var id = request["id"]?.DeepClone();
-        var method = request["method"]?.GetValue<string>();
+        string? method;
+        try
+        {
+            method = request["method"]?.GetValue<string>();
+        }
+        catch (InvalidOperationException)
+        {
+            method = null;
+        }
+
         if (method is null)
         {
             return id is null ? null : Error(id, -32600, "invalid request");
         }
 
+        using var methodActivity = DossierTelemetry.StartMcpMethod(method, id);
         if (id is null)
         {
             return null; // notification
@@ -247,7 +260,7 @@ public sealed class McpServer
                 "initialize" => Initialize(parameters),
                 "ping" => new JsonObject(),
                 "tools/list" => new JsonObject { ["tools"] = Tools() },
-                "tools/call" => CallTool(parameters),
+                "tools/call" => CallTool(parameters, methodActivity),
                 "resources/list" => new JsonObject { ["resources"] = Resources() },
                 "resources/templates/list" => new JsonObject { ["resourceTemplates"] = Templates() },
                 "resources/read" => ReadResource(parameters),
@@ -257,10 +270,12 @@ public sealed class McpServer
         }
         catch (McpException exception)
         {
+            DossierTelemetry.SetError(methodActivity, "McpException", $"JSON-RPC error {exception.Code}");
             return Error(id, exception.Code, exception.Message);
         }
         catch (Exception exception)
         {
+            DossierTelemetry.SetError(methodActivity, exception.GetType().Name, "unhandled MCP request exception");
             return Error(id, -32603, exception.Message);
         }
     }
@@ -345,7 +360,7 @@ public sealed class McpServer
         return tools;
     }
 
-    private JsonObject CallTool(JsonObject? parameters)
+    private JsonObject CallTool(JsonObject? parameters, Activity? methodActivity)
     {
         var name = parameters?["name"]?.GetValue<string>()
             ?? throw new McpException(-32602, "tools/call requires name");
@@ -354,6 +369,7 @@ public sealed class McpServer
             throw new McpException(-32602, $"unknown tool: {name}");
         }
 
+        using var toolActivity = DossierTelemetry.StartToolCall(name);
         JsonElement? arguments = parameters["arguments"] is { } node
             ? JsonDocument.Parse(node.ToJsonString()).RootElement.Clone()
             : null;
@@ -378,10 +394,14 @@ public sealed class McpServer
         }
         catch (DossierRequestException exception)
         {
+            DossierTelemetry.SetError(toolActivity, "DossierRequestException", "tool request failed");
+            DossierTelemetry.SetError(methodActivity, "DossierRequestException", "tool request failed");
             return ToolResult(Ops.Serialize(ErrorEnvelope.Of(exception.Code, exception.Message)), isError: true);
         }
         catch (Exception exception) when (exception is ArgumentException or JsonException or InvalidOperationException or IOException)
         {
+            DossierTelemetry.SetError(toolActivity, exception.GetType().Name, "tool request failed");
+            DossierTelemetry.SetError(methodActivity, exception.GetType().Name, "tool request failed");
             return ToolResult(Ops.Serialize(ErrorEnvelope.Of("invalid_request", exception.Message)), isError: true);
         }
     }

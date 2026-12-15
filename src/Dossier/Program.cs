@@ -8,6 +8,8 @@ if (args.Length == 0)
     return 1;
 }
 
+using var traceListener = DossierTelemetry.EnableStderrTraceIfRequested(Environment.GetEnvironmentVariable(DossierTelemetry.TraceEnvironmentVariable));
+
 try
 {
     // Reject unknown options and valueless options before the switch: no store is opened,
@@ -373,9 +375,34 @@ try
         case "serve":
         {
             var port = ParseInt(ValueAfter(args, "--port"), "--port") ?? 8787;
-            using var server = new WebServer(new DossierStore(), port);
+            var bind = ValueAfter(args, "--bind") ?? "127.0.0.1";
+            var issuer = ValueAfter(args, "--issuer") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_ISSUER"));
+            var audience = ValueAfter(args, "--audience") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_AUDIENCE"));
+            var requiredScope = ValueAfter(args, "--required-scope") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_REQUIRED_SCOPE"));
+            var requiredRole = ValueAfter(args, "--required-role") ?? NonBlank(Environment.GetEnvironmentVariable("DOSSIER_MCP_REQUIRED_ROLE"));
+            McpAuthOptions? auth = null;
+            if (issuer is not null || audience is not null || requiredScope is not null || requiredRole is not null)
+            {
+                auth = new McpAuthOptions
+                {
+                    Issuer = issuer ?? string.Empty,
+                    Audience = audience ?? string.Empty,
+                    RequiredScope = requiredScope,
+                    RequiredRole = requiredRole,
+                };
+                if (auth.Validate() is { } authError)
+                {
+                    throw new InvalidOperationException(authError);
+                }
+            }
+
+            using var server = new WebServer(new DossierStore(), port, null, new WebServerOptions
+            {
+                BindAddress = bind,
+                Auth = auth,
+            });
             server.Start();
-            Console.Error.WriteLine($"listening on http://127.0.0.1:{port}/");
+            Console.Error.WriteLine($"listening on http://{bind}:{port}/ (MCP at /mcp{(auth is null ? string.Empty : ", bearer auth required")})");
             using var stop = new ManualResetEventSlim();
             Console.CancelKeyPress += (_, e) =>
             {
@@ -484,6 +511,8 @@ static int? ParseLimit(string? value)
     return limit;
 }
 
+static string? NonBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
 // Per-verb option table: value-taking flags, boolean flags, and the index where flags may start
 // (2 for `dossier compile`, whose sub-verb is args[1]). A verb missing from the table is not
 // validated, so init/version/mcp keep their exact behaviour. Every other token is a positional
@@ -511,7 +540,7 @@ static (string[] ValueFlags, string[] BooleanFlags, int Start)? VerbSpec(string[
         "--assets", "--index-max-tokens", "--max-files", "--max-file-bytes", "--max-total-bytes",
         "--profile"], ["--respect-limits"], 1),
     "import" => (["--from", "--db"], [], 1),
-    "serve" => (["--port"], [], 1),
+    "serve" => (["--port", "--bind", "--issuer", "--audience", "--required-scope", "--required-role"], [], 1),
     _ => null,
 };
 

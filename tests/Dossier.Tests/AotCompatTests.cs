@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -336,5 +338,129 @@ public sealed class AotCompatTests
         await Assert.That(locator.GetProperty("selector").GetString()!.StartsWith("L1-L", StringComparison.Ordinal)).IsTrue();
         var provenance = fact.GetProperty("fact").GetProperty("provenance").GetRawText();
         await Assert.That(provenance).IsEqualTo("""{"actor":"dossier-cli","actor_type":"tool","channel":"cli","posted_at":""" + JsonSerializer.Serialize(fact.GetProperty("fact").GetProperty("provenance").GetProperty("posted_at").GetString()) + "}");
+    }
+
+    [Test]
+    public async Task Aot_TelemetrySourceIsNamedDossierAndVersioned()
+    {
+        await Assert.That(DossierTelemetry.Source.Name).IsEqualTo("Dossier");
+        await Assert.That(DossierTelemetry.Source.Version).IsEqualTo(ExpectedVersion());
+        await Assert.That(DossierTelemetry.TraceEnvironmentVariable).IsEqualTo("DOSSIER_TRACE");
+    }
+
+    [Test]
+    public async Task Aot_ServeRefusesNonLoopbackBindWithoutBearerAuth()
+    {
+        using var db = new TempDb();
+        var (exit, stdout, stderr) = await Run(db.DbPath, "serve", "--port", "0", "--bind", "0.0.0.0");
+        await Assert.That(exit).IsEqualTo(1);
+        await Assert.That(stdout).IsEqualTo(string.Empty);
+        await Assert.That(stderr.Contains("non-loopback", StringComparison.Ordinal)).IsTrue();
+        await Assert.That(stderr.Contains("authentication", StringComparison.OrdinalIgnoreCase)).IsTrue();
+    }
+
+    [Test]
+    public async Task Aot_ServeRejectsPartialOrInvalidAuthConfiguration()
+    {
+        using var db = new TempDb();
+        var (partialExit, partialOut, partialErr) = await Run(db.DbPath, "serve", "--port", "0", "--issuer", "https://issuer.example");
+        await Assert.That(partialExit).IsEqualTo(1);
+        await Assert.That(partialOut).IsEqualTo(string.Empty);
+        await Assert.That(partialErr.Contains("audience", StringComparison.OrdinalIgnoreCase)).IsTrue();
+
+        var (badExit, _, badErr) = await Run(db.DbPath, "serve", "--port", "0", "--issuer", "not-a-url", "--audience", "dossier");
+        await Assert.That(badExit).IsEqualTo(1);
+        await Assert.That(badErr.Contains("issuer", StringComparison.OrdinalIgnoreCase)).IsTrue();
+
+        var (bindExit, _, bindErr) = await Run(db.DbPath, "serve", "--port", "0", "--bind", "not-an-ip");
+        await Assert.That(bindExit).IsEqualTo(1);
+        await Assert.That(bindErr.Contains("--bind", StringComparison.Ordinal)).IsTrue();
+    }
+
+    [Test]
+    public async Task Aot_ServeCliProcessMountsMcpEndpoint()
+    {
+        using var db = new TempDb();
+        Process? process = null;
+        var port = 0;
+        for (var attempt = 0; attempt < 5 && process is null; attempt++)
+        {
+            using var probe = new TcpListener(IPAddress.Loopback, 0);
+            probe.Start();
+            port = ((IPEndPoint)probe.LocalEndpoint).Port;
+            probe.Stop();
+
+            var info = new ProcessStartInfo("dotnet")
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+            };
+            info.ArgumentList.Add(Path.Combine(AppContext.BaseDirectory, "Dossier.dll"));
+            info.ArgumentList.Add("serve");
+            info.ArgumentList.Add("--port");
+            info.ArgumentList.Add(port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            info.Environment["DOSSIER_DB"] = db.DbPath;
+            var candidate = Process.Start(info)!;
+            string? line = null;
+            try
+            {
+                line = await candidate.StandardError.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (TimeoutException)
+            {
+            }
+
+            if (line is not null && line.Contains("listening on", StringComparison.Ordinal))
+            {
+                process = candidate;
+            }
+            else
+            {
+                try
+                {
+                    if (!candidate.HasExited)
+                    {
+                        candidate.Kill(entireProcessTree: true);
+                    }
+                }
+                catch (InvalidOperationException)
+                {
+                }
+
+                candidate.Dispose();
+            }
+        }
+
+        await Assert.That(process).IsNotNull();
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}/"), Timeout = TimeSpan.FromSeconds(15) };
+            using var request = new HttpRequestMessage(HttpMethod.Post, "mcp")
+            {
+                Content = new StringContent(TestMcpHttp.InitializeBody(), Encoding.UTF8, "application/json"),
+            };
+            request.Headers.TryAddWithoutValidation("Accept", "application/json");
+            using var response = await http.SendAsync(request);
+            await Assert.That((int)response.StatusCode).IsEqualTo(200);
+            await Assert.That(response.Headers.Contains("Mcp-Session-Id")).IsTrue();
+            var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            await Assert.That(body.GetProperty("result").GetProperty("serverInfo").GetProperty("name").GetString()).IsEqualTo("dossier");
+        }
+        finally
+        {
+            try
+            {
+                if (!process!.HasExited)
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+            }
+            catch (InvalidOperationException)
+            {
+            }
+
+            process!.Dispose();
+        }
     }
 }

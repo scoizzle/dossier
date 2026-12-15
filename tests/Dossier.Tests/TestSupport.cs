@@ -124,7 +124,7 @@ internal static class TestServers
     /// a new port, bounded and without sleeps. The range avoids the OS ephemeral range used by
     /// outgoing test connections.
     /// </summary>
-    public static Task<WebServer> StartAsync(DossierStore store, TimeSpan? revisionPollInterval = null)
+    public static Task<WebServer> StartAsync(DossierStore store, TimeSpan? revisionPollInterval = null, WebServerOptions? options = null)
     {
         const int FirstPort = 20_000;
         const int LastPortExclusive = 32_000;
@@ -132,7 +132,7 @@ internal static class TestServers
 
         for (var attempt = 0; attempt < Attempts; attempt++)
         {
-            var server = new WebServer(store, Random.Shared.Next(FirstPort, LastPortExclusive), revisionPollInterval);
+            var server = new WebServer(store, Random.Shared.Next(FirstPort, LastPortExclusive), revisionPollInterval, options);
             try
             {
                 server.Start();

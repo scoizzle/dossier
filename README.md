@@ -85,13 +85,14 @@ The examples below write `dossier`; prefix it with `./` when it is the extracted
 - `dossier changes --since <cursor>` reads what other writers changed since a cursor.
 - `dossier dossier compile --subject <name> --budget <n>` compiles the cited, budgeted dossier.
 - `dossier publish --out <dir>` exports a bundle of files an agent can read with no tools at all.
+- `dossier mcp` serves MCP over stdio; `dossier serve --port <n>` serves the web UI and the same MCP tools over Streamable HTTP at `/mcp` (optional bearer auth, SSE streaming/resumption, OpenTelemetry-compatible spans via `DOSSIER_TRACE=1`).
 
-Also: `show`, `retract`, `import`, `mcp`, `serve`. Full reference: [cli](https://github.com/scoizzle/dossier/blob/main/docs/cli.md).
+Also: `show`, `retract`, `import`, `mcp`, `serve`. Full reference: [cli](https://github.com/scoizzle/dossier/blob/main/docs/cli.md) and [mcp-http](https://github.com/scoizzle/dossier/blob/main/docs/mcp-http.md).
 
 ## For agents
 
 - **Skill:** [`skills/dossier/SKILL.md`](https://github.com/scoizzle/dossier/blob/main/skills/dossier/SKILL.md) is how to use Dossier well: the loop, the rules and the commands.
-- **MCP:** `dossier mcp` serves JSON-RPC over stdio. Tools: `dump`, `post_facts`, `correlate`, `search`, `get_fact`, `compile_dossier`, `check`, `verify_facts`, `changes`.
+- **MCP:** `dossier mcp` serves JSON-RPC over stdio, and `dossier serve` serves Streamable HTTP MCP at `/mcp` (sessions, SSE, optional bearer auth). Tools: `dump`, `post_facts`, `correlate`, `search`, `get_fact`, `compile_dossier`, `check`, `verify_facts`, `changes`.
 - **Several agents, one store:** [multi-agent](https://github.com/scoizzle/dossier/blob/main/docs/multi-agent.md) is the loop for a shared store, what it guarantees and what it does not.
 - **No tools?** A published bundle is plain markdown; start at its `AGENTS.md`, then `INDEX.md`, then one subject file. See [publish](https://github.com/scoizzle/dossier/blob/main/docs/publish.md).
 - **Contract:** the JSON Schemas in [`contract/`](https://github.com/scoizzle/dossier/tree/main/contract) are the normative shapes.
@@ -112,6 +113,7 @@ Also: `show`, `retract`, `import`, `mcp`, `serve`. Full reference: [cli](https:/
 | --- | --- |
 | [concepts](https://github.com/scoizzle/dossier/blob/main/docs/concepts.md) | The model, invariants, budget modes, the strict-mode guarantee, design notes |
 | [cli](https://github.com/scoizzle/dossier/blob/main/docs/cli.md) | Verbs, CLI examples, MCP server, web UI and `/api/graph` |
+| [mcp-http](https://github.com/scoizzle/dossier/blob/main/docs/mcp-http.md) | Streamable HTTP MCP at `/mcp`: sessions, SSE replay limits, bearer auth, telemetry, sticky routing |
 | [publish](https://github.com/scoizzle/dossier/blob/main/docs/publish.md) | Markdown and JSONL bundles, import, profiles and shards |
 | [multi-agent](https://github.com/scoizzle/dossier/blob/main/docs/multi-agent.md) | Several agents on one store: the loop, derived status, the research it answers, what is not covered |
 | [evaluation](https://github.com/scoizzle/dossier/blob/main/docs/evaluation.md) | Measured results, what they do not prove, reproducing them |

@@ -230,12 +230,30 @@ internal sealed class TestRsaKey : IDisposable
         DateTime? expires = null,
         string? issuerOverride = null,
         string? audienceOverride = null,
-        string? keyIdOverride = null)
+        string? keyIdOverride = null,
+        string? azp = null,
+        string? appid = null,
+        string? clientId = null)
     {
         var claims = new List<Claim>();
         if (subject is not null)
         {
             claims.Add(new Claim("sub", subject));
+        }
+
+        if (azp is not null)
+        {
+            claims.Add(new Claim("azp", azp));
+        }
+
+        if (appid is not null)
+        {
+            claims.Add(new Claim("appid", appid));
+        }
+
+        if (clientId is not null)
+        {
+            claims.Add(new Claim("client_id", clientId));
         }
 
         if (scope is not null)
@@ -340,9 +358,14 @@ internal sealed class OidcTestServer : IDisposable
         DateTime? expires = null,
         string? issuerOverride = null,
         string? audienceOverride = null,
-        string? keyIdOverride = null) =>
-        key.Sign(Issuer, Audience, scope: scope, role: role, expires: expires,
-            issuerOverride: issuerOverride, audienceOverride: audienceOverride, keyIdOverride: keyIdOverride);
+        string? keyIdOverride = null,
+        string? subject = "user-1",
+        string? azp = null,
+        string? appid = null,
+        string? clientId = null) =>
+        key.Sign(Issuer, Audience, subject: subject, scope: scope, role: role, expires: expires,
+            issuerOverride: issuerOverride, audienceOverride: audienceOverride, keyIdOverride: keyIdOverride,
+            azp: azp, appid: appid, clientId: clientId);
 
     private async Task AcceptLoopAsync(CancellationToken token)
     {

@@ -216,6 +216,26 @@ public sealed class McpTelemetryTests
     }
 
     [Test]
+    public async Task Telemetry_StderrListenerEscapesControlCharactersInTagValues()
+    {
+        using var writer = new StringWriter();
+        using var listener = DossierTelemetry.EnableStderrTraceIfRequested("1", writer);
+        using (var activity = DossierTelemetry.Source.StartActivity("test.span", ActivityKind.Internal))
+        {
+            activity?.SetTag("mcp.tool.name", "bad\r\nname\tvalue");
+        }
+
+        var output = writer.ToString();
+        var lines = output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where(line => line.Contains("test.span", StringComparison.Ordinal))
+            .ToArray();
+        await Assert.That(lines.Length).IsEqualTo(1);
+        await Assert.That(lines[0].Contains("bad\\r\\nname\\tvalue", StringComparison.Ordinal)).IsTrue();
+        await Assert.That(lines[0].Contains('\r')).IsFalse();
+        await Assert.That(lines[0].Contains('\t')).IsFalse();
+    }
+
+    [Test]
     public async Task Telemetry_StdioTraceWritesSpansToStderrAndKeepsStdoutProtocolOnly()
     {
         using var db = new TempDb();

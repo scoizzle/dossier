@@ -169,12 +169,10 @@ internal static class McpAuthConfiguration
             return;
         }
 
-        var subject = identity.FindFirst("sub")?.Value
-            ?? identity.FindFirst("client_id")?.Value
-            ?? identity.Name;
-        if (!string.IsNullOrEmpty(subject))
+        var actor = DossierMcp.ResolveTokenActor(principal);
+        if (actor is not null)
         {
-            System.Diagnostics.Activity.Current?.SetTag("enduser.id", subject);
+            System.Diagnostics.Activity.Current?.SetTag("enduser.id", actor);
         }
     }
 

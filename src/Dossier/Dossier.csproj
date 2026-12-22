@@ -59,7 +59,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.1" />
     <!-- The official MCP C# SDK: tools/resources registration shared by stdio and Streamable HTTP. -->
     <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
     <!-- Bearer-token validation for /mcp (JWT parsing, JWKS discovery and signature checks). -->

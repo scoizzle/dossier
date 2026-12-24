@@ -43,6 +43,14 @@
     <TrimmerSingleWarn>false</TrimmerSingleWarn>
   </PropertyGroup>
 
+  <!-- The pointer pack (no RID) writes only the pointer package. From SDK 11 an outer AOT tool pack also
+       packs the host RID as an inner Native AOT build, but CI and release pack each RID in its own step,
+       so that inner pack repeated the RID's AOT compile (about a minute per job). The pointer's contents
+       do not depend on this property; RID packs (RuntimeIdentifier set) keep the SDK default. -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' == '' and '$(PublishAot)' == 'true'">
+    <CreateRidSpecificToolPackages>false</CreateRidSpecificToolPackages>
+  </PropertyGroup>
+
   <ItemGroup>
     <EmbeddedResource Include="www\index.html" LogicalName="index.html" />
     <EmbeddedResource Include="www\app.js" LogicalName="app.js" />

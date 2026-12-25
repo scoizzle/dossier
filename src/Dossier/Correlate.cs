@@ -67,28 +67,25 @@ public sealed partial class DossierStore
             }
         }
 
-        var pairs = new HashSet<(string Fact, string Target)>();
+        var groups = new List<List<string>>();
 
         if (matchers.Contains("same_ref", StringComparer.Ordinal))
         {
-            AddSameRefPairs(connection, subjectIds, pairs);
+            AddSameRefGroups(connection, subjectIds, groups);
         }
 
         if (matchers.Contains("shared_tag", StringComparer.Ordinal))
         {
-            AddSharedTagPairs(ReadLiveFactTags(connection, subjectIds), pairs);
+            AddSharedTagGroups(ReadLiveFactTags(connection, subjectIds), groups);
         }
 
-        var ordered = pairs
-            .OrderBy(pair => pair.Fact, StringComparer.Ordinal)
-            .ThenBy(pair => pair.Target, StringComparer.Ordinal)
-            .ToList();
+        var ordered = FirstPairs(groups, MaxProposals + 1);
 
         var response = new CorrelateResponse();
         if (ordered.Count > MaxProposals)
         {
             response.Truncated = true;
-            ordered = ordered.Take(MaxProposals).ToList();
+            ordered.RemoveRange(MaxProposals, ordered.Count - MaxProposals);
         }
 
         foreach (var pair in ordered)
@@ -110,10 +107,10 @@ public sealed partial class DossierStore
     }
 
     /// <summary>External refs grouped by normalized (kind, target); each fact pair proposes both ways.</summary>
-    private static void AddSameRefPairs(
+    private static void AddSameRefGroups(
         SqliteConnection connection,
         IReadOnlyList<string>? subjectIds,
-        HashSet<(string Fact, string Target)> pairs)
+        List<List<string>> groups)
     {
         var sql = new StringBuilder(
             "SELECT r.fact_id, r.kind, r.target FROM refs r JOIN facts f ON f.id = r.fact_id WHERE f.status = 'live'");
@@ -121,7 +118,7 @@ public sealed partial class DossierStore
         AppendSubjectFilter(sql, parameters, subjectIds);
         sql.Append(" ORDER BY r.fact_id, r.seq");
 
-        var groups = new Dictionary<(string Kind, string Target), List<string>>();
+        var byKey = new Dictionary<(string Kind, string Target), (List<string> Ids, HashSet<string> Seen)>();
 
         using var command = Command(connection, null, sql.ToString());
         BindAll(command, parameters);
@@ -138,27 +135,20 @@ public sealed partial class DossierStore
                 continue;
             }
 
-            var key = (kind, target);
-            if (!groups.TryGetValue(key, out var factIds))
-            {
-                factIds = new List<string>();
-                groups[key] = factIds;
-            }
-
-            if (!factIds.Contains(factId, StringComparer.Ordinal))
-            {
-                factIds.Add(factId);
-            }
+            AddMember(byKey, (kind, target), factId);
         }
 
-        AddPairwise(groups.Values, pairs);
+        foreach (var group in byKey.Values)
+        {
+            groups.Add(group.Ids);
+        }
     }
 
-    private static void AddSharedTagPairs(
+    private static void AddSharedTagGroups(
         Dictionary<string, List<string>> tagsByFact,
-        HashSet<(string Fact, string Target)> pairs)
+        List<List<string>> groups)
     {
-        var groups = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var byTag = new Dictionary<string, (List<string> Ids, HashSet<string> Seen)>(StringComparer.Ordinal);
 
         foreach (var (factId, tags) in tagsByFact)
         {
@@ -170,39 +160,99 @@ public sealed partial class DossierStore
                     continue;
                 }
 
-                if (!groups.TryGetValue(normalized, out var factIds))
-                {
-                    factIds = new List<string>();
-                    groups[normalized] = factIds;
-                }
-
-                if (!factIds.Contains(factId, StringComparer.Ordinal))
-                {
-                    factIds.Add(factId);
-                }
+                AddMember(byTag, normalized, factId);
             }
         }
 
-        AddPairwise(groups.Values, pairs);
+        foreach (var group in byTag.Values)
+        {
+            groups.Add(group.Ids);
+        }
     }
 
-    private static void AddPairwise(
-        IEnumerable<List<string>> groups,
-        HashSet<(string Fact, string Target)> pairs)
+    private static void AddMember<TKey>(
+        Dictionary<TKey, (List<string> Ids, HashSet<string> Seen)> groups,
+        TKey key,
+        string factId)
+        where TKey : notnull
     {
-        foreach (var factIds in groups)
+        if (!groups.TryGetValue(key, out var group))
         {
-            foreach (var fact in factIds)
+            group = (new List<string>(), new HashSet<string>(StringComparer.Ordinal));
+            groups[key] = group;
+        }
+
+        if (group.Seen.Add(factId))
+        {
+            group.Ids.Add(factId);
+        }
+    }
+
+    /// <summary>
+    /// The first <paramref name="limit"/> ordered pairs (fact, other) where fact and other share
+    /// a group, deduplicated and ordered by fact then other (ordinal). Equivalent to building
+    /// every pair and sorting, but never materializes more than <paramref name="limit"/> pairs:
+    /// a fact needs at most limit+1 members from each group (one may be itself) to know its
+    /// smallest limit partners, so work stays bounded however large a group grows.
+    /// </summary>
+    private static List<(string Fact, string Target)> FirstPairs(List<List<string>> groups, int limit)
+    {
+        var result = new List<(string Fact, string Target)>();
+        var groupsByFact = new Dictionary<string, List<List<string>>>(StringComparer.Ordinal);
+        foreach (var group in groups)
+        {
+            if (group.Count < 2)
             {
-                foreach (var other in factIds)
+                continue;
+            }
+
+            group.Sort(StringComparer.Ordinal);
+            foreach (var factId in group)
+            {
+                if (!groupsByFact.TryGetValue(factId, out var memberOf))
                 {
-                    if (!string.Equals(fact, other, StringComparison.Ordinal))
+                    memberOf = new List<List<string>>();
+                    groupsByFact[factId] = memberOf;
+                }
+
+                memberOf.Add(group);
+            }
+        }
+
+        var facts = groupsByFact.Keys.ToList();
+        facts.Sort(StringComparer.Ordinal);
+
+        var partners = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var fact in facts)
+        {
+            var need = limit - result.Count;
+            if (need <= 0)
+            {
+                break;
+            }
+
+            partners.Clear();
+            foreach (var group in groupsByFact[fact])
+            {
+                var take = Math.Min(group.Count, need + 1);
+                for (var index = 0; index < take; index++)
+                {
+                    if (!string.Equals(group[index], fact, StringComparison.Ordinal))
                     {
-                        pairs.Add((fact, other));
+                        partners.Add(group[index]);
                     }
                 }
             }
+
+            var sorted = partners.ToList();
+            sorted.Sort(StringComparer.Ordinal);
+            for (var index = 0; index < sorted.Count && index < need; index++)
+            {
+                result.Add((fact, sorted[index]));
+            }
         }
+
+        return result;
     }
 
     private static Dictionary<string, List<string>> ReadLiveFactTags(

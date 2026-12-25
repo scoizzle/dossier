@@ -194,7 +194,40 @@ public sealed class McpTests
         }))!.ToJsonString();
         var text = JsonDocument.Parse(reply).RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString();
 
-        await Assert.That(text).IsEqualTo(JsonSerializer.Serialize(db.Store.Show(factId), JsonCodec.Options));
+        await Assert.That(text).IsEqualTo(JsonSerializer.Serialize(db.Store.Show(factId), JsonCodec.OutputOptions));
+    }
+
+    [Test]
+    public async Task Mcp_ToolTextWritesQuotesBackticksAndNonAsciiAsThemselves()
+    {
+        // An agent pays for tool text in tokens: a six-character \uXXXX escape for a quote or a backtick
+        // costs several. Only control characters stay escaped, and the text still parses to the stored value.
+        const string Body = "Run `dotnet test` with \"quotes\", <T> & 'apostrophes' + café → naïve\tend";
+        using var db = new TempDb();
+        var factId = db.Store.PostFacts(Fixtures.Post("Widget", Fixtures.Fact(Body))).Response.Facts[0].Id;
+        var server = new McpServer(db.Store);
+
+        string Text(string name, object arguments) => JsonDocument.Parse(server.Handle(JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id = 1,
+            method = "tools/call",
+            @params = new { name, arguments },
+        }))!.ToJsonString()).RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+
+        foreach (var text in new[]
+        {
+            Text("get_fact", new { id = factId }),
+            Text("search", new { q = "dotnet" }),
+            Text("compile_dossier", new { subject = "Widget", depth = "full" }),
+        })
+        {
+            await Assert.That(text).Contains("Run `dotnet test` with \\\"quotes\\\", <T> & 'apostrophes' + café → naïve\\tend");
+            await Assert.That(text).DoesNotContain("\\u00");
+        }
+
+        var fact = JsonDocument.Parse(Text("get_fact", new { id = factId })).RootElement.GetProperty("fact");
+        await Assert.That(fact.GetProperty("text").GetString()).IsEqualTo(Body);
     }
 
     [Test]

@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -18,8 +19,25 @@ public static class JsonCodec
         TypeInfoResolver = DossierJsonContext.Default,
     };
 
+    /// <summary>
+    /// The same contract for JSON a caller reads: MCP tool results, CLI output and the page's API. Only the
+    /// escaping differs: quotes, backticks, &lt;, &gt;, &amp;, apostrophes, + and non-ASCII text are written as
+    /// themselves instead of six-character \uXXXX escapes, which an agent pays for in tokens. Control
+    /// characters are still escaped. Never used for stored columns or hashed text, whose bytes must not change.
+    /// None of this output is embedded in HTML: the page reads its JSON with fetch, served as
+    /// application/json with nosniff.
+    /// </summary>
+    public static readonly JsonSerializerOptions OutputOptions = new(Options)
+    {
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+    };
+
     internal static string Serialize<T>(T value) =>
         JsonSerializer.Serialize(value, (JsonTypeInfo<T>)Options.GetTypeInfo(typeof(T)));
+
+    /// <summary>Serializes a response for a caller to read; see <see cref="OutputOptions"/>.</summary>
+    internal static string SerializeOutput<T>(T value) =>
+        JsonSerializer.Serialize(value, (JsonTypeInfo<T>)OutputOptions.GetTypeInfo(typeof(T)));
 
     internal static T? Deserialize<T>(string json) =>
         JsonSerializer.Deserialize(json, (JsonTypeInfo<T>)Options.GetTypeInfo(typeof(T)));

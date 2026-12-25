@@ -77,7 +77,13 @@ jobs:
       - name: Build
         run: dotnet build Dossier.sln -c Release --no-restore
 
+      # Tests write SQLite stores and bundles under the temp directory. On hosted Windows runners
+      # that is on C:, which is about 3x slower here than the workspace disk (D:). RUNNER_TEMP is on
+      # the workspace disk on every runner. Linux and macOS read TMPDIR, so this only moves Windows.
       - name: Test
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: dotnet test --solution Dossier.sln -c Release --no-build --minimum-expected-tests 330
 
       # The graph page script runs under a stub DOM against the committed API fixture (Node ships on the runner image).

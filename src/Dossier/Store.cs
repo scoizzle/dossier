@@ -88,7 +88,10 @@ public sealed partial class DossierStore
         );
 
         CREATE INDEX IF NOT EXISTS idx_refs_target ON refs(target);
-        CREATE INDEX IF NOT EXISTS idx_refs_fact_id ON refs(fact_id);
+        -- refs' primary key (fact_id, seq) already indexes fact_id, so a separate fact_id index only cost
+        -- bytes and a page write per ref. Stores made before it was dropped lose it here; on a store
+        -- without it this is a read, like the CREATE ... IF NOT EXISTS above.
+        DROP INDEX IF EXISTS idx_refs_fact_id;
         CREATE INDEX IF NOT EXISTS idx_refs_currency ON refs(rel, target, fact_id, seq)
             WHERE kind = 'fact' AND rel IN ('derived_from', 'refutes', 'contradicts', 'supersedes');
         CREATE INDEX IF NOT EXISTS idx_facts_subject_id ON facts(subject_id);

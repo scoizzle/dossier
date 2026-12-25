@@ -18,11 +18,35 @@ public sealed class StoreSchemaTests
                 .IsEqualTo(1);
         }
 
-        foreach (var index in new[] { "idx_refs_target", "idx_refs_fact_id", "idx_facts_subject_id", "idx_facts_content_hash" })
+        foreach (var index in new[] { "idx_refs_target", "idx_facts_subject_id", "idx_facts_content_hash" })
         {
             await Assert.That(Fixtures.Count(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name = $name", ("$name", index)))
                 .IsEqualTo(1);
         }
+    }
+
+    [Test]
+    public async Task Schema_DropsTheRedundantRefsFactIdIndexAndLooksUpRefsByThePrimaryKey()
+    {
+        using var db = new TempDb();
+        using (var old = db.Store.OpenConnection())
+        using (var create = old.CreateCommand())
+        {
+            // A store made before the drop still carries the index.
+            create.CommandText = "CREATE INDEX idx_refs_fact_id ON refs(fact_id)";
+            create.ExecuteNonQuery();
+        }
+
+        var reopened = new DossierStore(db.DbPath);
+        using var connection = reopened.OpenConnection();
+        await Assert.That(Fixtures.Count(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_refs_fact_id'")).IsEqualTo(0);
+
+        // A lookup by fact id is still an index search, on the primary key's own index.
+        using var plan = connection.CreateCommand();
+        plan.CommandText = "EXPLAIN QUERY PLAN SELECT * FROM refs WHERE fact_id = 'x'";
+        using var reader = plan.ExecuteReader();
+        await Assert.That(reader.Read()).IsTrue();
+        await Assert.That(reader.GetString(3)).Contains("USING INDEX sqlite_autoindex_refs_1 (fact_id=?)");
     }
 
     [Test]

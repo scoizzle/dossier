@@ -56,7 +56,7 @@ public sealed class AotCompatTests
         var request = new GraphRequest { Subject = GraphSeed.Root, Depth = 2 };
         var json = Ops.Graph(db.Store, request);
 
-        await Assert.That(json).IsEqualTo(Json(db.Store.Graph(request)));
+        await Assert.That(json).IsEqualTo(JsonSerializer.Serialize(db.Store.Graph(request), JsonCodec.OutputOptions));
         foreach (var name in new[] { "\"format\":1", "\"max_nodes\":500", "\"from_kind\":", "\"to_kind\":", "\"truncated\":{\"subjects\":" })
         {
             await Assert.That(json.Contains(name)).IsTrue();

@@ -156,8 +156,8 @@ public sealed class ChangesToolTests
         db.Store.PostFacts(Fixtures.Post("Alpha", Fixtures.Fact("alpha one")));
         db.Store.PostFacts(Fixtures.Post("Beta", Fixtures.Fact("beta one")));
 
-        var plain = JsonSerializer.Serialize(db.Store.ReadChanges(0, 3), JsonCodec.Options);
-        var withNull = JsonSerializer.Serialize(db.Store.ReadChanges(0, 3, null), JsonCodec.Options);
+        var plain = JsonSerializer.Serialize(db.Store.ReadChanges(0, 3), JsonCodec.OutputOptions);
+        var withNull = JsonSerializer.Serialize(db.Store.ReadChanges(0, 3, null), JsonCodec.OutputOptions);
 
         await Assert.That(withNull).IsEqualTo(plain);
     }
@@ -177,7 +177,7 @@ public sealed class ChangesToolTests
 
         var result = CallTool(server, "changes", new { since = 0, limit = 100, subject = "Alpha" });
         await Assert.That(result.GetProperty("isError").GetBoolean()).IsFalse();
-        var expected = JsonSerializer.Serialize(db.Store.ReadChanges(0, 100, "Alpha"), JsonCodec.Options);
+        var expected = JsonSerializer.Serialize(db.Store.ReadChanges(0, 100, "Alpha"), JsonCodec.OutputOptions);
         await Assert.That(result.GetProperty("content")[0].GetProperty("text").GetString()).IsEqualTo(expected);
 
         // The first call of a session: ask for the newest row and keep `next` as the cursor.

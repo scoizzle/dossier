@@ -477,6 +477,11 @@ public sealed partial class DossierStore
         };
     }
 
+    /// <summary>
+    /// Budget accounting charges json at its fully escaped size, which is never smaller than the relaxed
+    /// text a caller receives (<see cref="JsonCodec.OutputOptions"/>), so used_tokens stays an upper bound
+    /// and which facts fit a budget does not depend on the output escaping.
+    /// </summary>
     private static string Serialize<T>(T value) => JsonCodec.Serialize(value);
 
     private static DossierSubject ResolveCompileSubject(SqliteConnection connection, string value)

@@ -384,7 +384,7 @@ public sealed class VerifyTests
         var result = Call(new { ids = new[] { derived } });
         await Assert.That(result.GetProperty("isError").GetBoolean()).IsFalse();
         var text = result.GetProperty("content")[0].GetProperty("text").GetString()!;
-        await Assert.That(text).IsEqualTo(JsonSerializer.Serialize(db.Store.Verify(new VerifyRequest { Ids = { derived } }), JsonCodec.Options));
+        await Assert.That(text).IsEqualTo(JsonSerializer.Serialize(db.Store.Verify(new VerifyRequest { Ids = { derived } }), JsonCodec.OutputOptions));
         var body = JsonDocument.Parse(text).RootElement;
         await Assert.That(body.GetProperty("current").GetBoolean()).IsFalse();
         await Assert.That(body.GetProperty("facts")[0].GetProperty("status").GetString()).IsEqualTo("stale");

@@ -22,7 +22,7 @@ public sealed class WebTests
 
             var fact = await http.GetAsync("api/fact?id=" + Uri.EscapeDataString(factId));
             await Assert.That((int)fact.StatusCode).IsEqualTo(200);
-            await Assert.That(await fact.Content.ReadAsStringAsync()).IsEqualTo(JsonSerializer.Serialize(db.Store.Show(factId), JsonCodec.Options));
+            await Assert.That(await fact.Content.ReadAsStringAsync()).IsEqualTo(JsonSerializer.Serialize(db.Store.Show(factId), JsonCodec.OutputOptions));
 
             var subjects = JsonDocument.Parse(await http.GetStringAsync("api/subjects")).RootElement;
             await Assert.That(subjects[0].GetProperty("name").GetString()).IsEqualTo("Widget");

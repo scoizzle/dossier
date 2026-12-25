@@ -57,10 +57,10 @@ try
 
             var store = new DossierStore();
             var result = store.PostFacts(request);
-            Console.WriteLine(JsonCodec.Serialize(result.Response));
+            Console.WriteLine(JsonCodec.SerializeOutput(result.Response));
             foreach (var error in result.Errors)
             {
-                Console.Error.WriteLine(JsonCodec.Serialize(error));
+                Console.Error.WriteLine(JsonCodec.SerializeOutput(error));
             }
 
             return 0;
@@ -86,7 +86,7 @@ try
             };
 
             var dumpResponse = new DossierStore().Dump(dumpRequest);
-            Console.WriteLine(JsonCodec.Serialize(dumpResponse));
+            Console.WriteLine(JsonCodec.SerializeOutput(dumpResponse));
             return 0;
         }
 
@@ -99,7 +99,7 @@ try
             };
 
             var correlateResponse = new DossierStore().Correlate(correlateRequest);
-            Console.WriteLine(JsonCodec.Serialize(correlateResponse));
+            Console.WriteLine(JsonCodec.SerializeOutput(correlateResponse));
             return 0;
         }
 
@@ -119,7 +119,7 @@ try
                 return 1;
             }
 
-            Console.WriteLine(JsonCodec.Serialize(new RetractedOutput(result.Id, "retracted")));
+            Console.WriteLine(JsonCodec.SerializeOutput(new RetractedOutput(result.Id, "retracted")));
             return 0;
         }
 
@@ -179,7 +179,7 @@ try
             }
 
             var verified = new DossierStore().Verify(new VerifyRequest { Ids = verifyIds });
-            Console.WriteLine(JsonCodec.Serialize(verified));
+            Console.WriteLine(JsonCodec.SerializeOutput(verified));
 
             // The answer is always printed. --require-current makes the command a gate: a cited fact
             // that is not live fails it, so `dossier verify --require-current <ids> && <act>` stops.
@@ -221,7 +221,7 @@ try
                 return 1;
             }
 
-            Console.WriteLine(JsonCodec.Serialize(show));
+            Console.WriteLine(JsonCodec.SerializeOutput(show));
             return 0;
         }
 
@@ -267,7 +267,7 @@ try
             Console.Error.WriteLine($"used_tokens: {dossier.UsedTokens}");
             Console.WriteLine(format == "markdown"
                 ? DossierStore.RenderMarkdown(dossier).TrimEnd('\n')
-                : JsonCodec.Serialize(dossier));
+                : JsonCodec.SerializeOutput(dossier));
             return 0;
         }
 
@@ -341,7 +341,7 @@ try
                 Console.Error.WriteLine(warning);
             }
 
-            Console.WriteLine(JsonCodec.Serialize(
+            Console.WriteLine(JsonCodec.SerializeOutput(
                 new PublishSummary(published.Out, published.Files.Count, published.Written, published.Subjects, published.Facts, published.Removed, jsonlFormat ? "jsonl" : null, jsonlFormat ? published.Assets : null)));
             if (published.Compliance is { } compliance)
             {
@@ -361,7 +361,7 @@ try
             }
 
             var imported = new DossierStore(ValueAfter(args, "--db")).Import(new ImportOptions { From = from });
-            Console.WriteLine(JsonCodec.Serialize(
+            Console.WriteLine(JsonCodec.SerializeOutput(
                 new ImportSummary(imported.Subjects, imported.Facts, imported.Refs, imported.Attachments, imported.Blobs, imported.Skipped)));
             return 0;
         }

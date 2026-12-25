@@ -62,7 +62,7 @@ public sealed partial class DossierStore
 /// </summary>
 public static class Ops
 {
-    public static string Serialize<T>(T value) => JsonCodec.Serialize(value);
+    public static string Serialize<T>(T value) => JsonCodec.SerializeOutput(value);
 
     public static T Parse<T>(JsonElement? arguments) where T : new() =>
         arguments is { ValueKind: JsonValueKind.Object } element

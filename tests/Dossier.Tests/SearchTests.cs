@@ -85,6 +85,26 @@ public sealed class SearchTests
     }
 
     [Test]
+    public async Task RefTarget_In_ListsAFactOnceWhenItRefsTheTargetTwice()
+    {
+        using var db = new TempDb();
+        var posted = db.Store.PostFacts(Fixtures.Post(
+            "Widget",
+            Fixtures.Fact("the target fact", localId: "t"),
+            Fixtures.Fact(
+                "the double pointer fact",
+                refs: new List<RefInput> { Fixtures.Ref("@t"), Fixtures.Ref("@t", rel: "depends_on") }),
+            Fixtures.Fact("an unrelated fact")));
+        var targetId = posted.Response.Facts[0].Id;
+        var pointerId = posted.Response.Facts[1].Id;
+
+        var result = db.Store.Search(new SearchRequest { RefTarget = targetId, Direction = "in" });
+
+        await Assert.That(result.Total).IsEqualTo(1);
+        await Assert.That(result.Hits.Select(hit => hit.Id).SequenceEqual(new[] { pointerId })).IsTrue();
+    }
+
+    [Test]
     public async Task RefTarget_Out_FindsReferencedFacts()
     {
         using var db = new TempDb();

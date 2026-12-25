@@ -53,6 +53,17 @@ jobs:
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
 
+      # Hosted Windows runners scan every file .NET writes with Defender real-time protection,
+      # and keep the NuGet cache on C:, which is much slower than the workspace disk (D:). The
+      # runner is thrown away after the job, so turning the scan off loses nothing.
+      - name: Speed up the Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          "RealTimeProtectionEnabled: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+          "NUGET_PACKAGES=$env:RUNNER_TEMP\nuget-packages" >> $env:GITHUB_ENV
+
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -220,6 +231,17 @@ jobs:
       - name: Keep LF line endings on Windows
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
+
+      # Hosted Windows runners scan every file .NET writes with Defender real-time protection,
+      # and keep the NuGet cache on C:, which is much slower than the workspace disk (D:). The
+      # runner is thrown away after the job, so turning the scan off loses nothing.
+      - name: Speed up the Windows runner
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          "RealTimeProtectionEnabled: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
+          "NUGET_PACKAGES=$env:RUNNER_TEMP\nuget-packages" >> $env:GITHUB_ENV
 
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -26,6 +26,39 @@ public sealed class StoreSchemaTests
     }
 
     [Test]
+    public async Task Schema_MovesAContentStoringFtsIndexToTheContentlessOne()
+    {
+        using var db = new TempDb();
+        var kept = db.Store.PostFacts(Fixtures.Post("Widget", Fixtures.Fact("the zeppelin hangar"))).Response.Facts[0].Id;
+        var gone = db.Store.PostFacts(Fixtures.Post("Widget", Fixtures.Fact("the zeppelin mooring"))).Response.Facts[0].Id;
+        using (var old = db.Store.OpenConnection())
+        using (var downgrade = old.CreateCommand())
+        {
+            // The index as stores made before the contentless table hold it: a full copy of text and tags.
+            downgrade.CommandText = """
+                DROP TABLE facts_fts;
+                CREATE VIRTUAL TABLE facts_fts USING fts5(text, tags);
+                INSERT INTO facts_fts(rowid, text, tags) SELECT rowid, text, '' FROM facts;
+                """;
+            downgrade.ExecuteNonQuery();
+        }
+
+        var reopened = new DossierStore(db.DbPath);
+        using (var connection = reopened.OpenConnection())
+        {
+            await Assert.That(Fixtures.Count(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'facts_fts' AND sql LIKE '%content=''''%'")).IsEqualTo(1);
+            await Assert.That(Fixtures.Count(connection, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'facts_fts_content'")).IsEqualTo(0);
+        }
+
+        // What was searchable stays searchable, and retract still takes a fact out of the index.
+        var hits = reopened.Search(new SearchRequest { Q = "zeppelin" }).Hits.Select(hit => hit.Id).ToList();
+        await Assert.That(hits).IsEquivalentTo(new[] { kept, gone });
+        reopened.Retract(gone);
+        await Assert.That(reopened.Search(new SearchRequest { Q = "zeppelin" }).Hits.Select(hit => hit.Id).ToList()).IsEquivalentTo(new[] { kept });
+        await Assert.That(reopened.Search(new SearchRequest { Q = "mooring", Status = "retracted" }).Hits.Count).IsEqualTo(0);
+    }
+
+    [Test]
     public async Task Schema_CreatesRevisionTriggersAndSeedRow()
     {
         using var db = new TempDb();

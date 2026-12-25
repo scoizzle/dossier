@@ -71,7 +71,9 @@ public sealed partial class DossierStore
             PRIMARY KEY (fact_id, sha256)
         );
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, tags);
+        -- Contentless: the index keeps only what MATCH and bm25 need, not a second copy of every fact's
+        -- text and tags (facts holds those). contentless_delete lets retract remove a row by rowid.
+        CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, tags, content='', contentless_delete=1);
 
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT NOT NULL PRIMARY KEY,
@@ -126,7 +128,7 @@ public sealed partial class DossierStore
         }
 
         // A current database is detected by a read; construction then writes nothing.
-        if (RevisionSchemaIsCurrent(connection))
+        if (FtsIsContentless(connection) && RevisionSchemaIsCurrent(connection))
         {
             return;
         }
@@ -137,6 +139,11 @@ public sealed partial class DossierStore
         Run(connection, "BEGIN IMMEDIATE");
         try
         {
+            if (!FtsIsContentless(connection))
+            {
+                Run(connection, RebuildFtsContentless);
+            }
+
             if (!RevisionSchemaIsCurrent(connection))
             {
                 Run(connection, DropRevisionTriggers() + RevisionTriggers());
@@ -161,6 +168,25 @@ public sealed partial class DossierStore
 
             throw;
         }
+    }
+
+    /// <summary>
+    /// Moves a store made with a content-storing facts_fts to the contentless one. The rows are copied from
+    /// the old index itself, so exactly what was searchable stays searchable under the same rowids.
+    /// </summary>
+    private const string RebuildFtsContentless = """
+        CREATE VIRTUAL TABLE facts_fts_contentless USING fts5(text, tags, content='', contentless_delete=1);
+        INSERT INTO facts_fts_contentless(rowid, text, tags) SELECT rowid, text, tags FROM facts_fts;
+        DROP TABLE facts_fts;
+        ALTER TABLE facts_fts_contentless RENAME TO facts_fts;
+        """;
+
+    /// <summary>True when facts_fts is the contentless table the schema creates.</summary>
+    private static bool FtsIsContentless(SqliteConnection connection)
+    {
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'facts_fts' AND sql LIKE '%contentless_delete=1%'";
+        return Convert.ToInt64(command.ExecuteScalar(), System.Globalization.CultureInfo.InvariantCulture) > 0;
     }
 
     private static readonly (string Table, string Name, string Op)[] TriggerSpecs = BuildTriggerSpecs();

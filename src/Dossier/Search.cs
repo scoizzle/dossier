@@ -137,7 +137,10 @@ public sealed partial class DossierStore
             }
             else
             {
-                conditions.Add("EXISTS (SELECT 1 FROM refs r WHERE r.fact_id = f.id AND r.target = $refTarget)");
+                // Driven from idx_refs_target, so the cost follows the matching refs, not the store: a
+                // correlated EXISTS per fact scanned every fact. Matching on rowid keeps the outer
+                // lookup on the table's own key, so a target nearly every fact refs is no slower.
+                conditions.Add("f.rowid IN (SELECT rf.rowid FROM refs r JOIN facts rf ON rf.id = r.fact_id WHERE r.target = $refTarget)");
                 parameters["$refTarget"] = request.RefTarget;
             }
         }

@@ -21,22 +21,51 @@ export function git(...args) {
   return run.stdout;
 }
 
+/** The contents of many blobs from one `git cat-file --batch`, keyed by object id. */
+function readBlobs(ids) {
+  const run = spawnSync('git', ['cat-file', '--batch'], { cwd: repoRoot, input: `${ids.join('\n')}\n`, maxBuffer: 512 * 1024 * 1024 });
+  if (run.status !== 0) die(`git cat-file --batch failed: ${run.stderr.toString().trim()}`);
+  const out = run.stdout;
+  const contents = new Map();
+  let at = 0;
+  while (at < out.length) {
+    const eol = out.indexOf(0x0a, at);
+    const [id, type, size] = out.toString('utf8', at, eol).split(' ');
+    if (type !== 'blob') die(`git cat-file --batch: ${id} is ${type ?? 'missing'}`);
+    const start = eol + 1;
+    contents.set(id, out.toString('utf8', start, start + Number(size)));
+    at = start + Number(size) + 1;
+  }
+  return contents;
+}
+
 /** The repository as it is at one commit: file lines, blob hashes, and refs that cite them. */
 export function repoAt(revision) {
   const rev = git('rev-parse', `${revision}^{commit}`).trim();
-  const tracked = git('ls-tree', '-r', '--name-only', rev).split('\n').filter(Boolean);
+  // One ls-tree gives every path and its blob hash; file contents are read in one cat-file batch
+  // on first use, instead of one git process per file (each was ~10 ms, ~300 per plan).
+  const blobs = new Map();
+  for (const entry of git('ls-tree', '-r', '-z', rev).split('\0').filter(Boolean)) {
+    const tab = entry.indexOf('\t');
+    const [, type, id] = entry.slice(0, tab).split(' ');
+    if (type === 'blob') blobs.set(entry.slice(tab + 1), id);
+  }
+  const tracked = [...blobs.keys()];
   const trackedSet = new Set(tracked);
   const files = new Map();
-  const blobs = new Map();
+  let contents;
 
   function linesOf(file) {
     if (!trackedSet.has(file)) throw new Error(`${file} is not in ${rev.slice(0, 8)}`);
-    if (!files.has(file)) files.set(file, git('show', `${rev}:${file}`).split('\n'));
+    if (!files.has(file)) {
+      contents ??= readBlobs([...new Set(blobs.values())]);
+      files.set(file, contents.get(blobs.get(file)).split('\n'));
+    }
     return files.get(file);
   }
 
   function blobOf(file) {
-    if (!blobs.has(file)) blobs.set(file, git('rev-parse', `${rev}:${file}`).trim());
+    if (!blobs.has(file)) die(`${file} is not a blob in ${rev.slice(0, 8)}`);
     return blobs.get(file);
   }
 

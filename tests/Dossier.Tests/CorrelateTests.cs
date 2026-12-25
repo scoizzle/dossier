@@ -161,4 +161,61 @@ public sealed class CorrelateTests
             .ToList();
         await Assert.That(ordered.SequenceEqual(sorted)).IsTrue();
     }
+
+    [Test]
+    public async Task Correlate_ExactlyAtCap_IsNotTruncated()
+    {
+        using var db = new TempDb();
+        // 10 facts share tag a (90 pairs) and 11 others share tag b (110 pairs): exactly 200.
+        var facts = Enumerable.Range(0, 21)
+            .Select(index => Fixtures.Fact($"cap fact {index} with a distinct body", tags: new List<string> { index < 10 ? "a" : "b" }))
+            .ToArray();
+        Post(db, facts);
+
+        var response = db.Store.Correlate(Request("shared_tag"));
+
+        await Assert.That(response.Proposed.Count).IsEqualTo(200);
+        await Assert.That(response.Truncated).IsNull();
+    }
+
+    [Test]
+    [Arguments(12)]
+    [Arguments(40)]
+    public async Task Correlate_MatchesBruteForcePairs(int count)
+    {
+        using var db = new TempDb();
+        var random = new Random(count);
+        var facts = Enumerable.Range(0, count)
+            .Select(index => Fixtures.Fact(
+                $"overlap fact {index} with a distinct body",
+                refs: new List<RefInput> { External($"https://example.test/{random.Next(4)}") },
+                tags: new List<string> { $"t{random.Next(5)}", $"u{random.Next(3)}" }))
+            .ToArray();
+        var ids = Post(db, facts);
+
+        var groups = new List<List<string>>();
+        for (var index = 0; index < count; index++)
+        {
+            foreach (var key in new[] { facts[index].Refs![0].Target!, facts[index].Tags![0], facts[index].Tags![1] })
+            {
+                groups.Add(Enumerable.Range(0, count)
+                    .Where(other => facts[other].Refs![0].Target == key || facts[other].Tags!.Contains(key))
+                    .Select(other => ids[other])
+                    .ToList());
+            }
+        }
+
+        var expected = groups
+            .SelectMany(group => group.SelectMany(fact => group.Where(other => other != fact).Select(other => (fact, other))))
+            .Distinct()
+            .OrderBy(pair => pair.fact, StringComparer.Ordinal)
+            .ThenBy(pair => pair.other, StringComparer.Ordinal)
+            .ToList();
+
+        var response = db.Store.Correlate(Request());
+        var actual = response.Proposed.Select(proposal => (proposal.FactId, proposal.Ref.Target!)).ToList();
+
+        await Assert.That(actual.SequenceEqual(expected.Take(200))).IsTrue();
+        await Assert.That(response.Truncated == true).IsEqualTo(expected.Count > 200);
+    }
 }

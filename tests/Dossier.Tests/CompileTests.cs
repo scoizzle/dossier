@@ -198,6 +198,61 @@ public sealed class CompileTests
     }
 
     [Test]
+    [Arguments(1)]
+    [Arguments(2)]
+    public async Task Dedupe_RandomNearDuplicates_MatchGreedyClustering(int seed)
+    {
+        using var db = new TempDb();
+        var random = new Random(seed);
+        var template = Enumerable.Range(1, 20).Select(i => $"w{i}").ToList();
+        var facts = new List<FactInput>();
+        for (var index = 0; index < 160; index++)
+        {
+            var tokens = index % 4 == 3
+                ? Enumerable.Range(0, random.Next(3, 8)).Select(_ => $"r{random.Next(40)}").Distinct().ToList()
+                : template.Where(_ => random.Next(10) > 0).Concat(Enumerable.Range(0, random.Next(4)).Select(_ => $"x{random.Next(6)}")).Distinct().ToList();
+            var fact = Fixtures.Fact(string.Join(' ', tokens) + $" n{index}");
+            fact.Confidence = random.Next(1, 10) / 10.0;
+            facts.Add(fact);
+        }
+
+        var ids = Post(db, "Widget", facts.ToArray());
+        var tokensById = ids
+            .Select((id, index) => (id, set: facts[index].Text!.Split(' ').ToHashSet(StringComparer.Ordinal)))
+            .ToDictionary(pair => pair.id, pair => pair.set, StringComparer.Ordinal);
+        static double J(HashSet<string> a, HashSet<string> b) =>
+            (double)a.Count(b.Contains) / (a.Count + b.Count - a.Count(b.Contains));
+
+        var reps = db.Store.Compile(Full(budget: 10_000_000)).Facts;
+        var covered = reps.SelectMany(f => f.Cites!).ToList();
+        await Assert.That(covered.Count).IsEqualTo(ids.Count);
+        await Assert.That(covered.ToHashSet().SetEquals(ids)).IsTrue();
+        await Assert.That(reps.Sum(f => f.Cites!.Count - 1)).IsGreaterThan(20);
+
+        for (var p = 0; p < reps.Count; p++)
+        {
+            var head = tokensById[reps[p].Id];
+            foreach (var cited in reps[p].Cites!.Skip(1))
+            {
+                // Absorbed by the first earlier representative it is near, never a later one.
+                await Assert.That(J(head, tokensById[cited]) >= 0.85).IsTrue();
+                for (var q = 0; q < p; q++)
+                {
+                    var earlier = tokensById[reps[q].Id];
+                    await Assert.That(earlier.Count >= 4 && J(earlier, tokensById[cited]) >= 0.85).IsFalse();
+                }
+            }
+
+            for (var q = 0; q < p; q++)
+            {
+                // A representative is never near an earlier one, or it would have been absorbed.
+                var earlier = tokensById[reps[q].Id];
+                await Assert.That(earlier.Count >= 4 && head.Count >= 4 && J(earlier, head) >= 0.85).IsFalse();
+            }
+        }
+    }
+
+    [Test]
     public async Task Compile_StrictDedupeKeepsContestedAndLiveNearDuplicatesApart()
     {
         using var db = new TempDb();

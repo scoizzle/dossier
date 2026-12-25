@@ -680,15 +680,71 @@ public sealed partial class DossierStore
     /// representative and absorbs later facts whose token-set Jaccard similarity to it is at least
     /// 0.85. Short facts never cluster. Complete mode skips this entirely, so every candidate is emitted.
     /// </summary>
+    /// <remarks>
+    /// Exact, not approximate: the result equals comparing every head with every later fact, but
+    /// only facts that share a rare token are compared (prefix filtering). Tokens are ordered by
+    /// how few facts carry them; two sets with Jaccard at least t share at least ceil(t * |x|)
+    /// tokens, so each must share a token with the other within its first |x| - ceil(t * |x|) + 1
+    /// tokens in that order. The prefix here uses floor, which is never shorter, so float rounding
+    /// can only add comparisons, never drop one. Every candidate is still checked with
+    /// <see cref="Jaccard"/>, and a head absorbs its matches in rank order as before.
+    /// </remarks>
     private static List<Candidate> Dedupe(List<Candidate> ranked)
     {
+        var frequency = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var candidate in ranked)
+        {
+            if (candidate.TextTokens.Count < DedupeMinTokens)
+            {
+                continue;
+            }
+
+            foreach (var token in candidate.TextTokens)
+            {
+                frequency[token] = frequency.GetValueOrDefault(token) + 1;
+            }
+        }
+
+        // postings[token] lists, in ascending rank index, the facts whose prefix holds the token.
+        var prefixes = new string[ranked.Count][];
+        var postings = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var i = 0; i < ranked.Count; i++)
+        {
+            var tokens = ranked[i].TextTokens;
+            if (tokens.Count < DedupeMinTokens)
+            {
+                prefixes[i] = Array.Empty<string>();
+                continue;
+            }
+
+            var prefixLength = Math.Min(tokens.Count, tokens.Count - (int)Math.Floor(DedupeThreshold * tokens.Count) + 1);
+            prefixes[i] = tokens
+                .OrderBy(token => frequency[token])
+                .ThenBy(token => token, StringComparer.Ordinal)
+                .Take(prefixLength)
+                .ToArray();
+            foreach (var token in prefixes[i])
+            {
+                if (!postings.TryGetValue(token, out var list))
+                {
+                    list = new List<int>();
+                    postings[token] = list;
+                }
+
+                list.Add(i);
+            }
+        }
+
         var representatives = new List<Candidate>();
-        var collapsed = new HashSet<string>(StringComparer.Ordinal);
+        var collapsed = new bool[ranked.Count];
+        var checkedBy = new int[ranked.Count];
+        Array.Fill(checkedBy, -1);
+        var matches = new List<int>();
 
         for (var i = 0; i < ranked.Count; i++)
         {
             var head = ranked[i];
-            if (collapsed.Contains(head.Id))
+            if (collapsed[i])
             {
                 continue;
             }
@@ -699,24 +755,38 @@ public sealed partial class DossierStore
                 continue;
             }
 
-            for (var j = i + 1; j < ranked.Count; j++)
+            matches.Clear();
+            foreach (var token in prefixes[i])
             {
-                var other = ranked[j];
-                if (collapsed.Contains(other.Id) || other.TextTokens.Count < DedupeMinTokens)
+                var list = postings[token];
+                var start = list.BinarySearch(i + 1);
+                for (var k = start < 0 ? ~start : start; k < list.Count; k++)
                 {
-                    continue;
-                }
+                    var j = list[k];
+                    if (checkedBy[j] == i || collapsed[j])
+                    {
+                        continue;
+                    }
 
-                // Only facts with the same derived status may cluster: a live line never absorbs a
-                // stale or contested one, or the reverse, because its cites would then name a fact of
-                // another status as if it said the same thing and hide that status from the reader.
-                if (head.Derived == other.Derived && Jaccard(head.TextTokens, other.TextTokens) >= DedupeThreshold)
-                {
-                    collapsed.Add(other.Id);
-                    head.Collapsed.Add(other.Id);
+                    checkedBy[j] = i;
+                    var other = ranked[j];
+
+                    // Only facts with the same derived status may cluster: a live line never absorbs a
+                    // stale or contested one, or the reverse, because its cites would then name a fact of
+                    // another status as if it said the same thing and hide that status from the reader.
+                    if (head.Derived == other.Derived && Jaccard(head.TextTokens, other.TextTokens) >= DedupeThreshold)
+                    {
+                        matches.Add(j);
+                    }
                 }
             }
 
+            matches.Sort();
+            foreach (var j in matches)
+            {
+                collapsed[j] = true;
+                head.Collapsed.Add(ranked[j].Id);
+            }
         }
 
         return representatives;

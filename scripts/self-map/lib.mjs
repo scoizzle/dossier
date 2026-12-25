@@ -103,12 +103,19 @@ export function dossierAt(dll, dbPath) {
     });
   }
 
-  /** post_facts as `agent`; a rejected item is an error, since a partial batch would hide a bad fact. */
-  function post(agent, request) {
-    const [result] = mcp(agent, [{ name: 'post_facts', arguments: request }]);
-    if (result.errors?.length) throw new Error(`post rejected ${request.subject.name ?? request.subject.id}: ${JSON.stringify(result.errors[0])}`);
-    return result.response;
+  /**
+   * post_facts as `agent`, many requests in one MCP session (one process start, not one per
+   * request); a rejected item is an error, since a partial batch would hide a bad fact.
+   */
+  function postMany(agent, requests) {
+    if (requests.length === 0) return [];
+    const results = mcp(agent, requests.map((request) => ({ name: 'post_facts', arguments: request })));
+    return results.map((result, index) => {
+      const request = requests[index];
+      if (result.errors?.length) throw new Error(`post rejected ${request.subject.name ?? request.subject.id}: ${JSON.stringify(result.errors[0])}`);
+      return result.response;
+    });
   }
 
-  return { cli, mcp, post };
+  return { cli, mcp, postMany };
 }

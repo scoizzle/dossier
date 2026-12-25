@@ -774,9 +774,9 @@ mkdirSync(path.dirname(dbPath), { recursive: true });
 const store = dossierAt(dll, dbPath);
 const dossier = (args, input, cwd) => store.cli(args, input, cwd);
 
-function post(request, agent = EXTRACTOR) {
+function postMany(requests, agent = EXTRACTOR) {
   try {
-    return store.post(agent, request);
+    return store.postMany(agent, requests);
   } catch (error) {
     return die(error.message, 1);
   }
@@ -785,17 +785,20 @@ function post(request, agent = EXTRACTOR) {
 if (dossier(['init']).status !== 0) die('dossier init failed');
 
 // Subjects first, parents before children, so every parent id and every subject ref resolves.
+// Each pass posts every subject whose parent already has an id, in one MCP session.
 const subjectIds = new Map();
 const pending = [...subjects.values()];
 for (let guard = 0; pending.length > 0 && guard < 50; guard++) {
-  for (const owner of [...pending]) {
-    if (owner.parent && !subjectIds.has(owner.parent.toLowerCase())) continue;
+  const ready = pending.filter((owner) => !owner.parent || subjectIds.has(owner.parent.toLowerCase()));
+  if (ready.length === 0) break;
+  const requests = ready.map((owner) => {
     const input = { name: owner.name, kind: owner.kind };
     if (owner.parent) input.parent = subjectIds.get(owner.parent.toLowerCase());
     if (owner.aliases.length > 0) input.aliases = owner.aliases;
-    subjectIds.set(owner.name.toLowerCase(), post({ subject: input, facts: [] }).subject.id);
-    pending.splice(pending.indexOf(owner), 1);
-  }
+    return { subject: input, facts: [] };
+  });
+  postMany(requests).forEach((response, index) => subjectIds.set(ready[index].name.toLowerCase(), response.subject.id));
+  for (const owner of ready) pending.splice(pending.indexOf(owner), 1);
 }
 if (pending.length > 0) die(`subject parents form a cycle: ${pending.map((owner) => owner.name).join(', ')}`, 1);
 
@@ -814,26 +817,37 @@ while (waiting.length > 0) {
     if (!groups.has(group)) groups.set(group, { owner: item.owner, agent: item.entry.agent, entries: [] });
     groups.get(group).entries.push(item.entry);
   }
-  for (const { owner, agent, entries } of groups.values()) {
-    const facts = entries.map((entry) => {
-      const refs = entry.refs.map((reference) => {
-        if (reference.fact) return { rel: reference.rel, kind: 'fact', target: factIds.get(`${reference.fact[0].toLowerCase()}#${reference.fact[1]}`), basis: reference.basis ?? 'derived' };
-        if (reference.subject) return { rel: reference.rel, kind: 'subject', target: subjects.get(reference.subject.toLowerCase()).name, basis: reference.basis ?? 'observed' };
-        return reference;
+  // One MCP session per agent per wave: the agent is the session's identity.
+  const byAgent = new Map();
+  for (const group of groups.values()) {
+    if (!byAgent.has(group.agent)) byAgent.set(group.agent, []);
+    byAgent.get(group.agent).push(group);
+  }
+  for (const [agent, agentGroups] of byAgent) {
+    const requests = agentGroups.map(({ owner, entries }) => {
+      const facts = entries.map((entry) => {
+        const refs = entry.refs.map((reference) => {
+          if (reference.fact) return { rel: reference.rel, kind: 'fact', target: factIds.get(`${reference.fact[0].toLowerCase()}#${reference.fact[1]}`), basis: reference.basis ?? 'derived' };
+          if (reference.subject) return { rel: reference.rel, kind: 'subject', target: subjects.get(reference.subject.toLowerCase()).name, basis: reference.basis ?? 'observed' };
+          return reference;
+        });
+        const out = { key: entry.key, kind: entry.kind, text: entry.text, refs };
+        if (entry.data !== undefined) out.data = entry.data;
+        if (entry.items) out.items = entry.items;
+        if (entry.tags?.length) out.tags = entry.tags;
+        if (entry.confidence !== undefined) out.confidence = entry.confidence;
+        return out;
       });
-      const out = { key: entry.key, kind: entry.kind, text: entry.text, refs };
-      if (entry.data !== undefined) out.data = entry.data;
-      if (entry.items) out.items = entry.items;
-      if (entry.tags?.length) out.tags = entry.tags;
-      if (entry.confidence !== undefined) out.confidence = entry.confidence;
-      return out;
+      return { subject: { id: subjectIds.get(owner.name.toLowerCase()) }, facts };
     });
-    const response = post({ subject: { id: subjectIds.get(owner.name.toLowerCase()) }, facts }, agent);
-    response.facts.forEach((result, index) => {
-      if (result.status !== 'new') die(`${owner.name}#${entries[index].key} was ${result.status}, expected new`, 1);
-      factIds.set(`${owner.name.toLowerCase()}#${entries[index].key}`, result.id);
+    postMany(requests, agent).forEach((response, groupIndex) => {
+      const { owner, entries } = agentGroups[groupIndex];
+      response.facts.forEach((result, index) => {
+        if (result.status !== 'new') die(`${owner.name}#${entries[index].key} was ${result.status}, expected new`, 1);
+        factIds.set(`${owner.name.toLowerCase()}#${entries[index].key}`, result.id);
+      });
+      posted += entries.length;
     });
-    posted += facts.length;
   }
   for (const item of ready) waiting.splice(waiting.indexOf(item), 1);
   waves++;
@@ -844,12 +858,13 @@ while (waiting.length > 0) {
 // under its repository path and dumped from there: the file ref reads docs/cli.md, not a temp path.
 let dumped = 0;
 const working = mkdtempSync(path.join(tmpdir(), 'dossier-self-map-docs-'));
-for (const owner of [...subjects.values()].filter((entry) => entry.kind === 'doc')) {
+const docs = [...subjects.values()].filter((entry) => entry.kind === 'doc');
+postMany(docs.map((owner) => ({ subject: { name: `${owner.name}/raw`, kind: 'raw', parent: subjectIds.get(owner.name.toLowerCase()) }, facts: [] })));
+for (const owner of docs) {
   const copy = path.join(working, owner.name);
   mkdirSync(path.dirname(copy), { recursive: true });
   writeFileSync(copy, linesOf(owner.name).join('\n'));
   const rawName = `${owner.name}/raw`;
-  post({ subject: { name: rawName, kind: 'raw', parent: subjectIds.get(owner.name.toLowerCase()) }, facts: [] });
   const run = dossier(['dump', '--source', owner.name, '--subject', rawName, '--split', 'heading', '--tag', 'raw'], undefined, working);
   if (run.status !== 0) die(`dump failed for ${owner.name}: ${run.err.trim()}`, 1);
   const manifest = JSON.parse(run.out);
